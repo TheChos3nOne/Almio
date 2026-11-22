@@ -247,11 +247,16 @@ class MpvStreamPlayer(
         if (!initialized || !surfaceReady) return
         if (!force && fileLoaded) return
 
+        val targetPath = if (uri.scheme.equals("file", ignoreCase = true)) {
+            uri.path ?: uri.toString()
+        } else {
+            uri.toString()
+        }
         val startSeconds = currentStartPositionMs / 1000.0
         val command = if (startSeconds > 0.0) {
-            arrayOf("loadfile", uri.toString(), "replace", "-1", "start=$startSeconds")
+            arrayOf("loadfile", targetPath, "replace", "-1", "start=$startSeconds")
         } else {
-            arrayOf("loadfile", uri.toString(), "replace")
+            arrayOf("loadfile", targetPath, "replace")
         }
         MPVLib.command(command)
         MPVLib.setPropertyBoolean("pause", false)
@@ -266,10 +271,15 @@ class MpvStreamPlayer(
             val label = if (subtitle.source != null) "$baseLabel (${subtitle.source})" else baseLabel
             val select = currentPreferredSubtitleLang != null &&
                 LanguageCatalog.matches(subtitle.lang, currentPreferredSubtitleLang)
+            val subPath = if (subtitle.url.startsWith("file://", ignoreCase = true)) {
+                Uri.parse(subtitle.url).path ?: subtitle.url
+            } else {
+                subtitle.url
+            }
             MPVLib.command(
                 arrayOf(
                     "sub-add",
-                    subtitle.url,
+                    subPath,
                     if (select || subtitle.local) "select" else "auto",
                     label,
                     subtitle.lang,

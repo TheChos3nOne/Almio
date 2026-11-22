@@ -3,9 +3,6 @@ import java.util.Properties
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
-    id("com.google.gms.google-services")
-    id("com.google.firebase.crashlytics")
-    id("com.google.firebase.firebase-perf")
 }
 
 fun stringPropertyOrEnv(name: String): String? =
@@ -36,6 +33,11 @@ if (localPropertiesFile.exists()) {
 }
 val posthogApiKey = (localProperties.getProperty("posthog.apiKey") ?: System.getenv("POSTHOG_API_KEY") ?: "").trim()
 val posthogHost = (localProperties.getProperty("posthog.host") ?: System.getenv("POSTHOG_HOST") ?: "https://us.i.posthog.com").trim()
+val updateGithubRepo = (
+    stringPropertyOrEnv("UPDATE_GITHUB_REPO")
+        ?: localProperties.getProperty("update.githubRepo")
+        ?: ""
+).trim()
 
 android {
     namespace = "com.stremio.mobile"
@@ -50,7 +52,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.stremio.mobile"
+        applicationId = "com.almio.mobile"
         minSdk = 24
         targetSdk = 37
         versionCode = stringPropertyOrEnv("VERSION_CODE")?.toIntOrNull() ?: 1
@@ -60,6 +62,7 @@ android {
         }
         buildConfigField("String", "POSTHOG_API_KEY", "\"$posthogApiKey\"")
         buildConfigField("String", "POSTHOG_HOST", "\"$posthogHost\"")
+        buildConfigField("String", "UPDATE_GITHUB_REPO", "\"$updateGithubRepo\"")
     }
 
     splits {
@@ -133,8 +136,6 @@ dependencies {
     implementation("androidx.navigation:navigation-compose:2.9.8")
     implementation("androidx.fragment:fragment:1.5.4")
 
-    implementation("com.facebook.android:facebook-login:18.2.3")
-
     implementation(files("libs/rustls-platform-verifier-0.1.1.aar"))
 
     implementation("androidx.media3:media3-exoplayer:1.10.1")
@@ -149,10 +150,6 @@ dependencies {
     implementation("com.github.Stremio:stremio-core-kotlin:1.15.0")
     implementation("com.jakewharton.timber:timber:5.0.1")
     debugImplementation("com.squareup.leakcanary:leakcanary-android:2.14")
-    implementation(platform("com.google.firebase:firebase-bom:34.15.0"))
-    implementation("com.google.firebase:firebase-analytics")
-    implementation("com.google.firebase:firebase-crashlytics")
-    implementation("com.google.firebase:firebase-perf")
     implementation("com.posthog:posthog-android:3.51.0")
     testImplementation("junit:junit:4.13.2")
 }

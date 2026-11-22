@@ -5,13 +5,21 @@
     android:viewportWidth="512"
     android:viewportHeight="512">
     <group
-        android:scaleX="0.45"
-        android:scaleY="0.45"
-        android:translateX="140.8"
-        android:translateY="140.8">
+        android:scaleX="0.65"
+        android:scaleY="0.65"
+        android:translateX="89.6"
+        android:translateY="89.6">
+        <!-- Left Ascending Ribbon of 'A' -->
         <path
             android:fillColor="#ffffff"
-            android:fillType="evenOdd"
-            android:pathData="M502.65,233.44L278.56,9.35C266.1,-3.12 245.9,-3.12 233.44,9.35L9.35,233.44C-3.12,245.9 -3.12,266.1 9.35,278.56L233.44,502.65C245.9,515.12 266.1,515.12 278.56,502.65L502.65,278.56C515.11,266.1 515.11,245.9 502.65,233.44Z M344.14,250.15L229.32,170.34C223.44,166.26 215.39,170.46 215.39,177.63V337.23C215.39,344.39 223.44,348.6 229.32,344.51L344.14,264.71C349.21,261.19 349.21,253.67 344.14,250.15Z"/>
+            android:pathData="M148,376 C134,376 126,360 134,346 L218,170 C230,146 250,130 276,130 C292,130 306,138 314,152 C322,166 318,184 306,196 L252,250 C236,266 218,286 200,310 L164,366 C160,372 154,376 148,376 Z" />
+        <!-- Right Descending & Swooping Ribbon of 'A' -->
+        <path
+            android:fillColor="#ffffff"
+            android:pathData="M284,140 C300,140 316,150 324,168 L374,278 C382,296 378,316 366,330 L348,350 C336,364 316,366 302,354 C288,342 284,322 294,306 L326,254 L284,140 Z" />
+        <!-- Center Play Arrow (▶) -->
+        <path
+            android:fillColor="#ffffff"
+            android:pathData="M230,220 C230,210 242,204 250,210 L320,250 C328,255 328,267 320,272 L250,312 C242,318 230,312 230,302 Z" />
     </group>
 </vector>

@@ -37,19 +37,25 @@ import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.stremio.mobile.core.theme.AccentPurple
 import com.stremio.mobile.core.theme.GlassSurface
 import com.stremio.mobile.core.theme.MutedText
+import com.stremio.mobile.core.theme.StremioBorderRadius
+import com.stremio.mobile.core.theme.StremioModalBg
+import com.stremio.mobile.core.theme.StremioOverlayColor
+import com.stremio.mobile.core.theme.StremioOverlayStrong
 import com.stremio.mobile.data.model.LIQUID_GLASS_RECOMMENDED_GLOBAL_ALPHA
 import com.stremio.mobile.data.model.LiquidGlassTuning
 
 // Global Theme and Haptic configurations
 data class GlobalUiTheme(
-    val style: String = "classic", // "classic" (Material UI) or "modern" (Liquid Glass)
+    val style: String = "playstore", // "playstore" (Stremio Web), "classic" (Material UI), or "modern" (Liquid Glass)
     val glassEffectsMode: String = "balanced",
     val glassAlpha: Float = LIQUID_GLASS_RECOMMENDED_GLOBAL_ALPHA,
     val hapticsEnabled: Boolean = true,
     val hapticsIntensity: String = "Medium",
     val liquidGlassTuning: LiquidGlassTuning = LiquidGlassTuning(),
     val adaptiveGlassContrast: Boolean = true,
-)
+) {
+    val isPlayStore: Boolean get() = style == "playstore"
+}
 
 data class GlassLegibility(
     val foreground: Color = Color.White,
@@ -156,6 +162,15 @@ fun ThemedCard(
             cornerRadius = cornerRadius,
             content = content,
         )
+    } else if (theme.isPlayStore) {
+        val radius = cornerRadius.coerceAtMost(StremioBorderRadius)
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(radius))
+                .background(StremioOverlayColor),
+            contentAlignment = Alignment.Center,
+            content = content,
+        )
     } else {
         Card(
             modifier = modifier,
@@ -227,6 +242,20 @@ fun ThemedButton(
                 .padding(horizontal = 18.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
+            content = content,
+        )
+    } else if (theme.isPlayStore) {
+        Button(
+            onClick = combinedOnClick,
+            modifier = modifier.defaultMinSize(minHeight = 46.dp),
+            enabled = enabled,
+            shape = RoundedCornerShape(StremioBorderRadius),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = containerColor,
+                contentColor = resolvedContentColor,
+                disabledContainerColor = StremioOverlayColor,
+                disabledContentColor = MutedText,
+            ),
             content = content,
         )
     } else {
@@ -418,6 +447,17 @@ fun ThemedChip(
                 content = content,
             )
         }
+    } else if (theme.isPlayStore) {
+        val shape = RoundedCornerShape(StremioBorderRadius)
+        Row(
+            modifier = modifier
+                .clip(shape)
+                .background(if (selected) AccentPurple else StremioOverlayColor)
+                .then(if (combinedOnClick != null) Modifier.clickable(enabled = enabled, onClick = combinedOnClick) else Modifier)
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            content = content,
+        )
     } else {
         val shape = RoundedCornerShape(999.dp)
         Row(
@@ -445,10 +485,10 @@ fun ThemedDropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
         modifier = modifier.background(
-            if (theme.style == "modern") {
-                legibility.surfaceTint.copy(alpha = (theme.glassAlpha * 0.42f * legibility.surfaceAlphaBoost + 0.10f).coerceIn(0.10f, 0.56f))
-            } else {
-                GlassSurface
+            when (theme.style) {
+                "modern" -> legibility.surfaceTint.copy(alpha = (theme.glassAlpha * 0.42f * legibility.surfaceAlphaBoost + 0.10f).coerceIn(0.10f, 0.56f))
+                "playstore" -> StremioModalBg
+                else -> GlassSurface
             }
         ),
         content = content,

@@ -13,6 +13,13 @@ import com.stremio.mobile.data.repository.AuthRepository
 import com.stremio.mobile.data.repository.BoardRepository
 import com.stremio.mobile.data.repository.CatalogRepository
 import com.stremio.mobile.data.repository.PlaybackRepository
+import com.stremio.mobile.download.AssetBundler
+import com.stremio.mobile.download.DownloadQueueManager
+import com.stremio.mobile.download.HttpDownloadEngine
+import com.stremio.mobile.download.OfflineDatabase
+import com.stremio.mobile.download.StorageVolumeManager
+import com.stremio.mobile.download.TorrentDownloadEngine
+import com.stremio.mobile.download.WatchProgressSyncManager
 import com.stremio.mobile.update.ApkInstaller
 import com.stremio.mobile.update.UpdateRepository
 
@@ -41,4 +48,25 @@ class AppContainer(context: Context) {
         StubStreamingServerController()
     }
 
+    val offlineDatabase = OfflineDatabase(context.applicationContext)
+    val storageVolumeManager = StorageVolumeManager(context.applicationContext)
+    val httpDownloadEngine = HttpDownloadEngine(storageVolumeManager, offlineDatabase)
+    val torrentDownloadEngine = TorrentDownloadEngine(serverController, httpDownloadEngine)
+    val assetBundler = AssetBundler(storageVolumeManager, offlineDatabase, core)
+    val downloadQueueManager = DownloadQueueManager(
+        context = context.applicationContext,
+        database = offlineDatabase,
+        storageVolumeManager = storageVolumeManager,
+        httpEngine = httpDownloadEngine,
+        torrentEngine = torrentDownloadEngine,
+        assetBundler = assetBundler,
+        core = core,
+    )
+    val watchProgressSyncManager = WatchProgressSyncManager(
+        context = context.applicationContext,
+        database = offlineDatabase,
+        core = core,
+        authRepository = authRepository,
+        queueManager = downloadQueueManager,
+    )
 }

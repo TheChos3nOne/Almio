@@ -219,8 +219,8 @@ fun PrivacyPolicyDialog(onDismiss: () -> Unit) {
                     )
                     
                     PrivacyBulletPoint(
-                        title = "1. Anonymous Analytics & Diagnostics",
-                        description = "We collect anonymous usage telemetry via PostHog and crash reports via Firebase Crashlytics to diagnose errors and optimize app performance."
+                        title = "1. Optional Usage Analytics",
+                        description = "When configured at build time (POSTHOG_API_KEY), optional anonymous usage telemetry via PostHog may be enabled. Official builds from source without a telemetry key send no analytics."
                     )
                     PrivacyBulletPoint(
                         title = "2. Absolute PII Sanitization",

@@ -2,6 +2,8 @@ package com.stremio.mobile.data.repository
 
 import android.net.Uri
 import com.stremio.mobile.core.StremioCore
+import com.stremio.mobile.data.model.DownloadItemEntity
+import com.stremio.mobile.data.model.OfflineSubtitleEntity
 import com.stremio.mobile.data.model.StreamOption
 import com.stremio.mobile.player.ExternalSubtitle
 import com.stremio.mobile.player.LanguageCatalog
@@ -14,6 +16,7 @@ import com.stremio.mobile.player.PlayerTrackOption
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import java.io.File
 
 class PlaybackRepository(
     private val core: StremioCore,
@@ -28,6 +31,46 @@ class PlaybackRepository(
     fun detachView() = playbackManager.detachView()
 
     fun release() = playbackManager.release()
+
+    fun loadOfflineDownload(
+        item: DownloadItemEntity,
+        offlineSubtitles: List<OfflineSubtitleEntity>,
+        engine: PlayerEngine = PlayerEngine.EXO,
+    ): Boolean {
+        val videoFile = File(item.localVideoPath)
+        if (!videoFile.exists() || videoFile.length() < 512 * 1024L) return false
+
+        val localUri = Uri.fromFile(videoFile)
+        runCatching {
+            core.loadOfflinePlayer(
+                type = item.type,
+                metaId = item.metaId,
+                videoId = item.videoId,
+                localUrl = localUri.toString(),
+                filename = item.filenameHint ?: videoFile.name,
+            )
+        }
+
+        val subtitles = offlineSubtitles.map { it.toExternalSubtitle() }
+        val preferredLang = runCatching { core.getSubtitleSettings().language }.getOrNull()
+        val settings = runCatching { core.getCtx().profile.settings }.getOrNull()
+        val onlineResume = runCatching {
+            val state = core.getPlayer().libraryItem?.state
+            if (state != null && state.videoId == item.videoId) state.timeOffset else 0L
+        }.getOrDefault(0L)
+        val startPositionMs = maxOf(item.playbackPositionMs, onlineResume)
+
+        playbackManager.load(
+            uri = localUri,
+            title = item.displayFullTitle,
+            startPositionMs = startPositionMs,
+            subtitles = subtitles,
+            preferredSubtitleLang = preferredLang,
+            engine = engine,
+            settings = settings,
+        )
+        return true
+    }
 
     suspend fun resolveAndLoadStream(
         option: StreamOption,

@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
@@ -20,6 +21,7 @@ import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Android
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Language
@@ -39,6 +41,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.stremio.mobile.core.theme.AccentPurple
@@ -58,6 +62,7 @@ enum class SettingsSubScreen {
     General,
     Interface,
     Player,
+    Downloads,
     Streaming,
     Android,
     LiquidGlassLab,
@@ -146,6 +151,12 @@ fun SettingsPanel(
                 title = "Player Settings",
                 description = "Subtitles, hardware decoding, and playback tools",
                 onClick = { onNavigateTo(SettingsSubScreen.Player) }
+            )
+            SettingsMenuRow(
+                icon = Icons.Outlined.DownloadForOffline,
+                title = "Downloads & Offline",
+                description = "Quality defaults, Wi-Fi only, Smart Downloads, and storage",
+                onClick = { onNavigateTo(SettingsSubScreen.Downloads) }
             )
             SettingsMenuRow(
                 icon = Icons.Outlined.Cloud,
@@ -345,7 +356,7 @@ fun <T> SettingsDropdownRow(
                 }
                 .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Column(
                 modifier = Modifier.weight(1f),
@@ -365,12 +376,15 @@ fun <T> SettingsDropdownRow(
                     )
                 }
             }
-            Box {
+            Box(modifier = Modifier.widthIn(max = 140.dp)) {
                 Text(
                     text = selectedLabel,
                     color = AccentPurple,
-                    fontSize = 15.sp,
+                    fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                 )
                 ThemedDropdownMenu(

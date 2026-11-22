@@ -55,6 +55,10 @@ import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.Shadow
 import com.stremio.mobile.core.theme.AccentPurple
+import com.stremio.mobile.core.theme.StremioBorderRadius
+import com.stremio.mobile.core.theme.StremioModalBg
+import com.stremio.mobile.core.theme.StremioOverlayColor
+import com.stremio.mobile.core.theme.StremioPrimaryFg
 import com.stremio.mobile.presentation.navigation.AppView
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -69,6 +73,65 @@ fun StremioBottomBar(
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val theme = LocalGlobalUiTheme.current
+    if (theme.isPlayStore) {
+        Column(
+            modifier = modifier
+                .fillMaxWidth()
+                .background(StremioModalBg),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(StremioOverlayColor),
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .height(64.dp)
+                    .padding(horizontal = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AppView.entries.forEach { view ->
+                    val selected = view == selectedView
+                    val fgColor = if (selected) StremioPrimaryFg else StremioPrimaryFg.copy(alpha = 0.45f)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(StremioBorderRadius))
+                            .background(if (selected) StremioOverlayColor else Color.Transparent)
+                            .clickable {
+                                if (theme.hapticsEnabled) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
+                                onSelect(view)
+                            }
+                            .padding(vertical = 8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = view.icon,
+                            contentDescription = view.label,
+                            tint = if (selected) AccentPurple else fgColor,
+                            modifier = Modifier.size(22.dp),
+                        )
+                        Text(
+                            text = view.label,
+                            color = fgColor,
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        return
+    }
     val tuning = theme.liquidGlassTuning.clamped()
     val useRealGlass = theme.style == "modern" && theme.glassEffectsMode != "static" && backdrop != null
     val legibility = if (theme.style == "modern" && theme.adaptiveGlassContrast) {
@@ -369,6 +432,7 @@ fun StremioBottomBar(
                     selectedColor = selectedTabColor,
                     unselectedColor = unselectedTabColor,
                     selectedIconColor = selectedIconColor,
+                    tabWidth = tabWidth,
                 )
             }
         }
@@ -383,6 +447,7 @@ private fun BottomTab(
     selectedColor: Color,
     unselectedColor: Color,
     selectedIconColor: Color,
+    tabWidth: androidx.compose.ui.unit.Dp,
 ) {
     val color by animateColorAsState(
         targetValue = if (selected) selectedColor else unselectedColor,
@@ -397,7 +462,7 @@ private fun BottomTab(
 
     Column(
         modifier = Modifier
-            .width(70.dp)
+            .width(tabWidth)
             .clip(RoundedCornerShape(999.dp))
             .clickable(onClick = onClick),
         horizontalAlignment = Alignment.CenterHorizontally,

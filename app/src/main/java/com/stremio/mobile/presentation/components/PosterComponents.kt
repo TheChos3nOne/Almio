@@ -20,9 +20,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.border
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -36,6 +38,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,6 +50,10 @@ import com.stremio.mobile.core.theme.AccentPurple
 import com.stremio.mobile.core.theme.CardFallback
 import com.stremio.mobile.core.theme.MutedText
 import com.stremio.mobile.core.theme.ScreenGutter
+import com.stremio.mobile.core.theme.StremioBorderRadius
+import com.stremio.mobile.core.theme.StremioOverlayColor
+import com.stremio.mobile.core.theme.StremioPrimaryBg
+import com.stremio.mobile.core.theme.StremioPrimaryFg
 import com.stremio.mobile.data.model.CatalogItem
 import com.stremio.mobile.data.model.CatalogShelf
 
@@ -63,7 +70,9 @@ fun PosterShelf(
     onItemClick: (CatalogItem) -> Unit,
     onSeeAllClick: (() -> Unit)? = null,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
+    val theme = LocalGlobalUiTheme.current
+    val isPlayStore = theme.isPlayStore
+    Column(verticalArrangement = Arrangement.spacedBy(if (isPlayStore) 10.dp else 20.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -73,30 +82,33 @@ fun PosterShelf(
             Text(
                 text = shelf.title,
                 modifier = Modifier.weight(1f),
-                color = Color.White,
-                fontSize = 18.sp,
+                color = if (isPlayStore) StremioPrimaryFg else Color.White,
+                fontSize = if (isPlayStore) 19.sp else 18.sp,
                 lineHeight = 22.sp,
-                fontWeight = FontWeight.ExtraBold,
+                fontWeight = if (isPlayStore) FontWeight.Medium else FontWeight.ExtraBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             if (onSeeAllClick != null && shelf.seeAllRequest != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.clickable(onClick = onSeeAllClick)
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = onSeeAllClick)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     Text(
-                        text = "SEE ALL",
-                        color = MutedText,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.ExtraBold,
+                        text = if (isPlayStore) "See All" else "SEE ALL",
+                        color = if (isPlayStore) StremioPrimaryFg.copy(alpha = 0.6f) else MutedText,
+                        fontSize = if (isPlayStore) 13.sp else 10.sp,
+                        fontWeight = if (isPlayStore) FontWeight.Medium else FontWeight.ExtraBold,
                     )
                     Icon(
                         imageVector = Icons.Outlined.ChevronRight,
                         contentDescription = null,
-                        tint = MutedText,
+                        tint = if (isPlayStore) StremioPrimaryFg.copy(alpha = 0.6f) else MutedText,
                         modifier = Modifier
-                            .padding(start = 5.dp, end = 0.dp)
+                            .padding(start = 4.dp)
                             .size(18.dp),
                     )
                 }
@@ -105,7 +117,7 @@ fun PosterShelf(
 
         LazyRow(
             contentPadding = PaddingValues(start = ScreenGutter, end = ScreenGutter),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(if (isPlayStore) 12.dp else 16.dp),
         ) {
             when {
                 shelf.isLoading -> {
@@ -143,81 +155,128 @@ fun PosterTile(
     item: CatalogItem,
     mode: ShelfMode,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = Modifier
-            .width(112.dp)
-            .aspectRatio(0.66f)
-            .clip(RoundedCornerShape(18.dp))
-            .background(CardFallback)
+    val theme = LocalGlobalUiTheme.current
+    val isPlayStore = theme.isPlayStore
+    val cornerRadius = if (isPlayStore) StremioBorderRadius else 18.dp
+    val aspect = if (isPlayStore) 0.683f else 0.66f
+
+    Column(
+        modifier = (if (modifier == Modifier) Modifier.width(114.dp) else modifier)
             .clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        AsyncImage(
-            model = ImageRequest.Builder(LocalContext.current)
-                .data(item.poster)
-                .size(224, 340)
-                .memoryCachePolicy(CachePolicy.ENABLED)
-                .crossfade(true)
-                .build(),
-            contentDescription = item.name,
-            modifier = Modifier.fillMaxSize(),
-            contentScale = ContentScale.Crop,
-        )
         Box(
             modifier = Modifier
-                .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        colorStops = arrayOf(
-                            0.0f to Color.Transparent,
-                            0.72f to Color.Transparent,
-                            1.0f to Color(0xAA000000),
+                .fillMaxWidth()
+                .aspectRatio(aspect)
+                .clip(RoundedCornerShape(cornerRadius))
+                .background(if (isPlayStore) StremioOverlayColor else CardFallback),
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(item.poster)
+                    .size(228, 340)
+                    .memoryCachePolicy(CachePolicy.ENABLED)
+                    .crossfade(true)
+                    .build(),
+                contentDescription = item.name,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop,
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            colorStops = arrayOf(
+                                0.0f to Color.Transparent,
+                                0.72f to Color.Transparent,
+                                1.0f to Color(0xAA000000),
+                            ),
                         ),
                     ),
-                ),
-        )
+            )
 
-        when (mode) {
-            ShelfMode.Continue -> {
-                val progress = item.progress ?: progressFor(item.id)
-                val isCompleted = item.watched
-
-                if (isCompleted) {
-                    CircleBadge(
-                        imageVector = Icons.Outlined.Check,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(8.dp),
-                    )
-                }
-
-                ProgressBar(
+            if (item.watched) {
+                CircleBadge(
+                    imageVector = Icons.Outlined.Check,
                     modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 3.dp, vertical = 4.dp),
-                    progress = progress,
+                        .align(Alignment.TopStart)
+                        .padding(8.dp),
                 )
             }
 
-            ShelfMode.Movie -> {
-                if (item.inCinema) {
-                    CinemaBadge(
+            when (mode) {
+                ShelfMode.Continue -> {
+                    val progress = item.progress ?: progressFor(item.id)
+                    if (isPlayStore) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(StremioPrimaryBg.copy(alpha = 0.55f))
+                                .border(2.dp, StremioPrimaryFg, CircleShape),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.PlayArrow,
+                                contentDescription = "Continue Watching",
+                                tint = StremioPrimaryFg,
+                                modifier = Modifier.size(24.dp),
+                            )
+                        }
+                    }
+
+                    ProgressBar(
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 8.dp),
+                            .align(Alignment.BottomCenter)
+                            .padding(
+                                horizontal = if (isPlayStore) 10.dp else 3.dp,
+                                vertical = if (isPlayStore) 10.dp else 4.dp,
+                            ),
+                        progress = progress,
                     )
                 }
+
+                ShelfMode.Movie -> {
+                    if (item.inCinema) {
+                        CinemaBadge(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 8.dp),
+                        )
+                    }
+                }
+
+                ShelfMode.Series -> Unit
             }
 
-            ShelfMode.Series -> Unit
+            if (mode == ShelfMode.Continue && item.type == "series" && item.remainingEpisodes != null && item.remainingEpisodes > 0) {
+                AddBadge(
+                    text = "+${item.remainingEpisodes}",
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 8.dp, end = 10.dp),
+                )
+            }
         }
 
-        if (mode == ShelfMode.Continue && item.type == "series" && item.remainingEpisodes != null && item.remainingEpisodes > 0) {
-            AddBadge(
-                text = "+${item.remainingEpisodes}",
+        if (isPlayStore && item.name.isNotBlank()) {
+            Text(
+                text = item.name,
+                color = StremioPrimaryFg,
+                fontSize = 13.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(top = 8.dp, end = 10.dp),
+                    .fillMaxWidth()
+                    .padding(top = 6.dp, start = 2.dp, end = 2.dp),
             )
         }
     }
@@ -225,15 +284,18 @@ fun PosterTile(
 
 @Composable
 private fun PosterSkeleton() {
+    val isPlayStore = LocalGlobalUiTheme.current.isPlayStore
     Box(
         modifier = Modifier
-            .width(112.dp)
-            .aspectRatio(0.66f)
-            .clip(RoundedCornerShape(18.dp))
+            .width(114.dp)
+            .aspectRatio(if (isPlayStore) 0.683f else 0.66f)
+            .clip(RoundedCornerShape(if (isPlayStore) StremioBorderRadius else 18.dp))
             .background(
-                Brush.verticalGradient(
-                    colors = listOf(Color(0xFF222231), Color(0xFF11111C)),
-                ),
+                if (isPlayStore) {
+                    Brush.verticalGradient(colors = listOf(StremioOverlayColor, StremioOverlayColor))
+                } else {
+                    Brush.verticalGradient(colors = listOf(Color(0xFF222231), Color(0xFF11111C)))
+                },
             ),
     )
 }
@@ -354,18 +416,20 @@ private fun ProgressBar(
     progress: Float,
     modifier: Modifier = Modifier,
 ) {
+    val isPlayStore = LocalGlobalUiTheme.current.isPlayStore
+    val barHeight = if (isPlayStore) 5.dp else 3.dp
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(3.dp)
+            .height(barHeight)
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0xFFE8E8EE)),
+            .background(if (isPlayStore) StremioPrimaryFg.copy(alpha = 0.3f) else Color(0xFFE8E8EE)),
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth(progress)
-                .height(3.dp)
-                .background(AccentPurple),
+                .height(barHeight)
+                .background(if (isPlayStore) StremioPrimaryFg else AccentPurple),
         )
     }
 }

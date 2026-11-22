@@ -13,6 +13,9 @@ import com.stremio.mobile.core.StremioCore
 import com.stremio.mobile.core.utils.parseStreamDescription
 import com.stremio.mobile.data.model.*
 import com.stremio.mobile.data.repository.*
+import com.stremio.mobile.download.DownloadQueueManager
+import com.stremio.mobile.download.StorageVolumeManager
+import com.stremio.mobile.download.WatchProgressSyncManager
 import com.stremio.mobile.player.PlaybackState
 import com.stremio.mobile.player.ExternalSubtitle
 import com.stremio.mobile.player.LanguageCatalog
@@ -39,7 +42,10 @@ import java.util.Locale
 import java.util.TimeZone
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -51,6 +57,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
 import org.json.JSONObject
 
 class MainViewModel(
@@ -62,6 +69,8 @@ class MainViewModel(
     private val updateRepository: UpdateRepository,
     private val apkInstaller: ApkInstaller,
     private val serverController: StreamingServerController,
+    private val downloadQueueManager: DownloadQueueManager,
+    private val watchProgressSyncManager: WatchProgressSyncManager,
     private val core: StremioCore,
     appContext: Context,
 ) : ViewModel() {
@@ -74,6 +83,10 @@ class MainViewModel(
     private val searchResults = MutableStateFlow(CatalogShelf(title = "Search", isLoading = false))
     private val searchShelves = MutableStateFlow<List<CatalogShelf>>(emptyList())
     private val isSearchOpen = MutableStateFlow(false)
+    private val searchHistoryPrefs by lazy {
+        this.appContext.getSharedPreferences("stremio_search_history", Context.MODE_PRIVATE)
+    }
+    private val searchHistory = MutableStateFlow(loadSearchHistory())
     private val library = MutableStateFlow(CatalogShelf(title = "Library", isLoading = false))
     private val addons = MutableStateFlow(AddonsUiState())
     private val selectedAddonDetails = MutableStateFlow<AddonDetailsUiState?>(null)
@@ -85,6 +98,7 @@ class MainViewModel(
     private val continueWatching = MutableStateFlow(CatalogShelf(title = "Continue Watching"))
     private val boardShelves = MutableStateFlow<List<CatalogShelf>>(emptyList())
     private val requestedRequests = mutableSetOf<String>()
+    private val restoredWatchHistoryMetaIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     @Volatile
     private var cachedBoard: com.stremio.core.models.CatalogsWithExtra? = null
@@ -161,6 +175,11 @@ class MainViewModel(
     private var lastTimeReportMs = 0L
     private var noSeedsPollJob: Job? = null
     private var unhealthySinceMs: Long? = null
+    private val hasSavedAccount = MutableStateFlow(!authRepository.getSavedAuthKey().isNullOrBlank())
+    private var activeOfflineDownload: DownloadItemEntity? = null
+    private var smartNextEpisodeTriggeredForVideoId: String? = null
+    private var cachedSeriesEpisodesJson: String? = null
+    private var seasonDownloadJob: Job? = null
 
     @Suppress("UNCHECKED_CAST")
     val uiState: StateFlow<MainUiState> = combine(
@@ -217,6 +236,19 @@ class MainViewModel(
             _updateState,
             isAutoUpdateEnabled,
             playerUiStyle,
+            watchProgressSyncManager.isOnlineFlow,
+            hasSavedAccount,
+            downloadQueueManager.downloadsFlow,
+            downloadQueueManager.downloadsByVideoIdFlow,
+            downloadQueueManager.seriesGroupsFlow,
+            downloadQueueManager.movieDownloadsFlow,
+            downloadQueueManager.storageStatsFlow,
+            downloadQueueManager.wifiOnlyFlow,
+            downloadQueueManager.triggerModeFlow,
+            downloadQueueManager.preferredDownloadQualityFlow,
+            downloadQueueManager.smartAutoDeleteWatchedFlow,
+            downloadQueueManager.smartDownloadNextEpisodeFlow,
+            searchHistory,
         )
     ) { values ->
         MainUiState(
@@ -275,6 +307,19 @@ class MainViewModel(
             glassHapticsEnabled = values[42] as Boolean,
             hapticsIntensity = values[43] as String,
             liquidGlassTuning = values[44] as LiquidGlassTuning,
+            isDeviceOnline = values[52] as Boolean,
+            hasSavedAccount = values[53] as Boolean,
+            downloads = values[54] as List<DownloadItemEntity>,
+            downloadsByVideoId = values[55] as Map<String, DownloadItemEntity>,
+            seriesDownloadGroups = values[56] as List<OfflineSeriesGroup>,
+            movieDownloads = values[57] as List<DownloadItemEntity>,
+            storageStats = values[58] as StorageStats,
+            downloadWifiOnly = values[59] as Boolean,
+            downloadTriggerMode = values[60] as DownloadTriggerMode,
+            preferredDownloadQuality = values[61] as String,
+            smartAutoDeleteWatched = values[62] as Boolean,
+            smartDownloadNextEpisode = values[63] as Boolean,
+            searchHistory = values[64] as List<String>,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -283,6 +328,9 @@ class MainViewModel(
     )
 
     init {
+        if (!watchProgressSyncManager.isOnlineFlow.value && downloadQueueManager.downloadsFlow.value.isNotEmpty()) {
+            selectedSection.value = MainSection.Downloads
+        }
         observeBoard()
         observeContinueWatching()
         observeDiscover()
@@ -292,7 +340,6 @@ class MainViewModel(
         observeCoreAuth()
         observeStreamingServer()
         restoreCoreSession()
-        checkForUpdates(manual = true)
 
         startServer() // Always start the streaming server on app startup
 
@@ -312,12 +359,12 @@ class MainViewModel(
                 if (accountState.isAuthenticated && accountState.authKey != null) {
                     authInFlight = false
                     authRepository.saveAuthKeyAndEmail(accountState.authKey, accountState.email ?: "")
+                    hasSavedAccount.value = true
                     refreshLibrary()
                     val email = accountState.email
                     if (!email.isNullOrBlank()) {
                         val hashedEmail = sha256(email)
                         com.posthog.PostHog.identify(hashedEmail)
-                        com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance().setUserId(hashedEmail)
                     }
                 }
             }
@@ -368,10 +415,6 @@ class MainViewModel(
                     event = "Streaming Server State Changed",
                     properties = mapOf("new_state" to stateName)
                 )
-                com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance().setCustomKey("server_state", stateName)
-                if (state is StreamingServerState.Failed) {
-                    com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance().setCustomKey("server_error", formatServerErrorMessage(state.message))
-                }
 
                 if (state is StreamingServerState.Ready) {
                     fetchStreamingServerSettingsDirectly()
@@ -629,9 +672,6 @@ class MainViewModel(
         } else {
             com.posthog.PostHog.optOut()
         }
-        
-        com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance()
-            .setCrashlyticsCollectionEnabled(enabled)
     }
 
     fun setAutoUpdateEnabled(enabled: Boolean) {
@@ -867,6 +907,14 @@ class MainViewModel(
         }
         val authKey = authRepository.getSavedAuthKey()
         if (!authKey.isNullOrBlank() && authKey != "mock_auth_key") {
+            hasSavedAccount.value = true
+            if (!watchProgressSyncManager.isOnlineFlow.value) {
+                isRestoringSession.value = false
+                viewModelScope.launch {
+                    runCatching { authRepository.loginWithToken(authKey) }
+                }
+                return
+            }
             isRestoringSession.value = true
             viewModelScope.launch {
                 val result = withTimeoutOrNull(5000) {
@@ -1000,6 +1048,9 @@ class MainViewModel(
     }
 
     fun openDiscoverCatalog(request: com.stremio.core.types.addon.ResourceRequest, title: String) {
+        if (isSearchOpen.value && searchQuery.value.trim().length >= 2) {
+            recordSearchHistory(searchQuery.value)
+        }
         isDiscoverSeeAll.value = true
         discoverCatalogRequest.value = request
         discoverCatalogTitle.value = title
@@ -1018,13 +1069,20 @@ class MainViewModel(
 
     fun openStreams(item: CatalogItem) {
         streamsJob?.cancel()
+        if (item.type != "series") {
+            val completedOffline = downloadQueueManager.getCompletedDownload(item.id)
+            if (completedOffline != null && !watchProgressSyncManager.isOnlineFlow.value) {
+                playOfflineDownload(completedOffline)
+                return
+            }
+        }
         val rememberedSelection = localContinueWatchingStreamSelection(item)
-        if (rememberedSelection != null) {
+        if (rememberedSelection != null && watchProgressSyncManager.isOnlineFlow.value) {
             openRememberedContinueWatchingStream(item, rememberedSelection)
             return
         }
 
-        streamsJob = launchStreamsMenuJob(item)
+        streamsJob = launchStreamsMenuJob(item, forDownloadMode = false)
     }
 
     private fun openRememberedContinueWatchingStream(item: CatalogItem, rememberedSelection: LocalStreamSelection) {
@@ -1085,11 +1143,36 @@ class MainViewModel(
         return item.continueWatchingVideoId?.takeIf { it.isNotBlank() } ?: item.id
     }
 
-    private fun launchStreamsMenuJob(item: CatalogItem): Job {
+    private fun launchStreamsMenuJob(item: CatalogItem, forDownloadMode: Boolean = false): Job {
         val isSeries = item.type == "series"
-        streams.value = StreamsUiState(forItem = item, isOpen = true, isLoading = true, isSeries = isSeries)
+        val offlineEpisodes = if (isSeries) parseOfflineEpisodesForSeries(item.id) else emptyList()
+        val offlineSeasons = offlineEpisodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+        val savedSeason = if (isSeries) getSavedSelectedSeason(item.id) else null
+        val initialSeason = savedSeason?.takeIf { offlineSeasons.isEmpty() || offlineSeasons.contains(it) }
+            ?: offlineSeasons.firstOrNull()
+
+        streams.value = StreamsUiState(
+            forItem = item,
+            isOpen = true,
+            isLoading = offlineEpisodes.isEmpty() && watchProgressSyncManager.isOnlineFlow.value,
+            isSeries = isSeries,
+            episodes = offlineEpisodes,
+            seasons = offlineSeasons,
+            selectedSeason = initialSeason,
+            forDownloadMode = forDownloadMode,
+            error = if (!isSeries && !watchProgressSyncManager.isOnlineFlow.value) {
+                "Device is offline. Connect to the internet to browse remote streams."
+            } else if (isSeries && offlineEpisodes.isEmpty() && !watchProgressSyncManager.isOnlineFlow.value) {
+                "No offline episodes found for this series."
+            } else {
+                null
+            },
+        )
 
         return viewModelScope.launch {
+            if (!watchProgressSyncManager.isOnlineFlow.value) {
+                return@launch
+            }
             runCatching { startServerInternal() }
 
             if (isSeries) {
@@ -1098,6 +1181,22 @@ class MainViewModel(
                         .collect { details ->
                             val videos = catalogRepository.extractVideos(details)
                             if (videos.isNotEmpty()) {
+                                val cachedMeta = downloadQueueManager.database.getMediaMeta(item.id)
+                                val cachedWatchedIds = cachedMeta?.episodes.orEmpty()
+                                    .filter { it.watched }
+                                    .map { it.videoId }
+                                    .toSet()
+                                if (cachedWatchedIds.isNotEmpty() && restoredWatchHistoryMetaIds.add(item.id)) {
+                                    val videosToRestore = videos.filter { !it.watched && it.id in cachedWatchedIds }
+                                    if (videosToRestore.isNotEmpty()) {
+                                        videosToRestore.forEach { v ->
+                                            core.markVideoAsWatched(v, true)
+                                        }
+                                        viewModelScope.launch {
+                                            runCatching { core.syncLibrary() }
+                                        }
+                                    }
+                                }
                                 val seasons = videos.mapNotNull { it.seriesInfo?.season?.toInt() }.distinct().sorted()
                                 val defaultSeason = defaultSeasonForVideos(videos) ?: seasons.firstOrNull()
                                 val episodes = videos.map { video ->
@@ -1108,16 +1207,21 @@ class MainViewModel(
                                         title = video.title,
                                         thumbnail = video.thumbnail,
                                         releaseDate = formatReleaseDate(video.released),
-                                        watched = video.watched,
+                                        watched = video.watched || (video.id in cachedWatchedIds),
                                         isCurrent = video.currentVideo,
                                     )
                                 }
+                                val savedSeason = getSavedSelectedSeason(item.id)
+                                val chosenSeason = streams.value.selectedSeason
+                                    ?: savedSeason?.takeIf { seasons.contains(it) }
+                                    ?: defaultSeason
                                 if (streams.value.isOpen) {
                                     streams.value = streams.value.copy(
                                         isLoading = false,
                                         episodes = episodes,
                                         seasons = seasons,
-                                        selectedSeason = defaultSeason,
+                                        selectedSeason = chosenSeason,
+                                        error = null,
                                     )
                                 }
                             }
@@ -1159,15 +1263,28 @@ class MainViewModel(
 
     fun selectEpisode(episode: EpisodeOption) {
         val item = streams.value.forItem ?: return
+        val completedOffline = downloadQueueManager.getCompletedDownload(episode.videoId)
+        if (!streams.value.forDownloadMode &&
+            completedOffline != null &&
+            !watchProgressSyncManager.isOnlineFlow.value
+        ) {
+            playOfflineDownload(completedOffline)
+            return
+        }
         streamsJob?.cancel()
         streams.value = streams.value.copy(
             selectedVideoId = episode.videoId,
             selectedEpisodeLabel = episodeDisplayLabel(episode.season, episode.episode, episode.title),
             releaseDateLabel = episode.releaseDate,
-            isLoading = true,
+            isLoading = watchProgressSyncManager.isOnlineFlow.value,
             streams = emptyList(),
-            error = null,
+            error = if (!watchProgressSyncManager.isOnlineFlow.value) {
+                "This episode is not downloaded for offline playback."
+            } else {
+                null
+            },
         )
+        if (!watchProgressSyncManager.isOnlineFlow.value) return
         streamsJob = viewModelScope.launch {
             runCatching { startServerInternal() }
             val collector = launch {
@@ -1194,7 +1311,24 @@ class MainViewModel(
         }
     }
 
+    private val seriesPrefs by lazy {
+        appContext.getSharedPreferences("stremio_series_prefs", android.content.Context.MODE_PRIVATE)
+    }
+
+    fun getSavedSelectedSeason(metaId: String): Int? {
+        val s = seriesPrefs.getInt("season_$metaId", -1)
+        return if (s > 0) s else null
+    }
+
+    fun saveSelectedSeason(metaId: String, season: Int) {
+        seriesPrefs.edit().putInt("season_$metaId", season).apply()
+    }
+
     fun selectSeason(season: Int) {
+        val item = streams.value.forItem ?: selectedDetails.value?.item
+        if (item != null) {
+            saveSelectedSeason(item.id, season)
+        }
         streams.value = streams.value.copy(selectedSeason = season)
     }
 
@@ -1290,8 +1424,16 @@ class MainViewModel(
     }
 
     private fun buildStreamOption(index: Int, coreStream: CoreStream): StreamOption {
-        val rawDescription = coreStream.stream.description?.takeIf { it.isNotBlank() }
-            ?: coreStream.stream.thumbnail
+        val filename = coreStream.stream.behaviorHints.filename?.takeIf { it.isNotBlank() }
+        val streamDesc = coreStream.stream.description?.takeIf { it.isNotBlank() }
+        val rawDescription = when {
+            filename != null && streamDesc != null -> {
+                if (streamDesc.contains(filename)) streamDesc else "$filename\n$streamDesc"
+            }
+            filename != null -> filename
+            streamDesc != null -> streamDesc
+            else -> coreStream.stream.thumbnail
+        }
         val parsed = parseStreamDescription(rawDescription)
         val quality = coreStream.stream.name?.let { name ->
             val resolutions = listOf("2160p", "4k", "1080p", "720p", "480p")
@@ -1392,6 +1534,8 @@ class MainViewModel(
             )
             rememberLocalStreamSelection(option)
             lastPlayedOption = option
+            activeOfflineDownload = null
+            smartNextEpisodeTriggeredForVideoId = null
             nextVideo.value = null
             showNextVideoPopup.value = false
             dismissedNextVideoId = null
@@ -1432,6 +1576,7 @@ class MainViewModel(
         subtitleObserverJob = null
         noSeedsPollJob?.cancel()
         noSeedsPollJob = null
+        activeOfflineDownload = null
         playbackRepository.release()
         playerOpen.value = false
         nextVideo.value = null
@@ -1502,9 +1647,27 @@ class MainViewModel(
         lastServerActivityMs = System.currentTimeMillis()
         if (durationMs <= 0) return
 
+        val offlineItem = activeOfflineDownload
         if (positionMs - lastTimeReportMs >= 5_000 || lastTimeReportMs == 0L) {
             lastTimeReportMs = positionMs
             playbackRepository.reportTimeChanged(positionMs, durationMs)
+            if (offlineItem != null) {
+                watchProgressSyncManager.recordOfflinePlaybackProgress(
+                    videoId = offlineItem.videoId,
+                    positionMs = positionMs,
+                    durationMs = durationMs,
+                )
+            }
+        }
+
+        if (offlineItem != null &&
+            offlineItem.type == "series" &&
+            downloadQueueManager.smartDownloadNextEpisodeFlow.value &&
+            smartNextEpisodeTriggeredForVideoId != offlineItem.videoId &&
+            positionMs.toDouble() / durationMs.toDouble() >= 0.85
+        ) {
+            smartNextEpisodeTriggeredForVideoId = offlineItem.videoId
+            maybeAutoDownloadNextEpisode(offlineItem)
         }
 
         val next = nextVideo.value ?: playbackRepository.getNextVideo()?.also { nextVideo.value = it }
@@ -1521,6 +1684,13 @@ class MainViewModel(
     fun onPlayerSeek(positionMs: Long, durationMs: Long) {
         lastTimeReportMs = positionMs
         playbackRepository.reportSeek(positionMs, durationMs)
+        activeOfflineDownload?.let { offlineItem ->
+            watchProgressSyncManager.recordOfflinePlaybackProgress(
+                videoId = offlineItem.videoId,
+                positionMs = positionMs,
+                durationMs = durationMs,
+            )
+        }
     }
 
     fun onPlayerPausedChanged(paused: Boolean) {
@@ -1534,9 +1704,35 @@ class MainViewModel(
 
     /** Called when ExoPlayer reaches the end of the current stream. */
     fun onPlaybackEnded() {
-        playbackRepository.reportEnded()
+        val validPlaybackReached = lastTimeReportMs > 0L
+        if (validPlaybackReached) {
+            playbackRepository.reportEnded()
+        }
+        val offlineItem = activeOfflineDownload
+        if (offlineItem != null && validPlaybackReached) {
+            val dur = offlineItem.durationMs.takeIf { it > 0L } ?: lastTimeReportMs
+            if (dur > 0L) {
+                watchProgressSyncManager.recordOfflinePlaybackProgress(
+                    videoId = offlineItem.videoId,
+                    positionMs = dur,
+                    durationMs = dur,
+                )
+            }
+            if (offlineItem.type == "series" &&
+                downloadQueueManager.smartDownloadNextEpisodeFlow.value &&
+                smartNextEpisodeTriggeredForVideoId != offlineItem.videoId
+            ) {
+                smartNextEpisodeTriggeredForVideoId = offlineItem.videoId
+                maybeAutoDownloadNextEpisode(offlineItem)
+            }
+            val nextOffline = findNextDownloadedEpisode(offlineItem)
+            if (profileSettings.value?.bingeWatching == true && nextOffline != null) {
+                playOfflineDownload(nextOffline)
+                return
+            }
+        }
         val next = nextVideo.value
-        if (profileSettings.value?.bingeWatching == true && next != null) {
+        if (validPlaybackReached && profileSettings.value?.bingeWatching == true && next != null) {
             playNextVideo(next)
         } else {
             closePlayer()
@@ -1770,7 +1966,66 @@ class MainViewModel(
         isSearchOpen.value = true
     }
 
+    private fun loadSearchHistory(): List<String> {
+        val raw = searchHistoryPrefs.getString("recent_queries", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotBlank()) add(item)
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveSearchHistory(items: List<String>) {
+        val arr = JSONArray()
+        items.forEach { arr.put(it) }
+        searchHistoryPrefs.edit().putString("recent_queries", arr.toString()).apply()
+    }
+
+    fun recordSearchHistory(rawQuery: String) {
+        val trimmed = rawQuery.trim()
+        if (trimmed.length < 2) return
+        val updated = buildList {
+            add(trimmed)
+            searchHistory.value.forEach { existing ->
+                if (!existing.equals(trimmed, ignoreCase = true)) {
+                    add(existing)
+                }
+            }
+        }.take(15)
+        searchHistory.value = updated
+        saveSearchHistory(updated)
+    }
+
+    fun removeSearchHistoryItem(query: String) {
+        val updated = searchHistory.value.filterNot { it.equals(query, ignoreCase = true) }
+        searchHistory.value = updated
+        saveSearchHistory(updated)
+    }
+
+    fun clearSearchHistory() {
+        searchHistory.value = emptyList()
+        saveSearchHistory(emptyList())
+    }
+
+    fun submitSearch(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isNotBlank()) {
+            recordSearchHistory(trimmed)
+            if (searchQuery.value != trimmed) {
+                search(trimmed)
+            }
+        }
+    }
+
     fun clearSearch() {
+        val currentQuery = searchQuery.value
+        if (currentQuery.trim().length >= 2 && searchResults.value.items.isNotEmpty()) {
+            recordSearchHistory(currentQuery)
+        }
         searchJob?.cancel()
         searchJob = null
         isSearchOpen.value = false
@@ -1780,26 +2035,42 @@ class MainViewModel(
     }
 
     fun openDetails(item: CatalogItem) {
+        if (isSearchOpen.value && searchQuery.value.trim().length >= 2) {
+            recordSearchHistory(searchQuery.value)
+        }
         detailsJob?.cancel()
-        selectedDetails.value = MetaDetails(item = item, isLoading = true)
+        val cachedMeta = downloadQueueManager.database.getMediaMeta(item.id)
+        val fallbackDetails = cachedMeta?.let { buildMetaDetailsFromOfflineEntity(item, it) }
+        val isOnline = watchProgressSyncManager.isOnlineFlow.value
+        selectedDetails.value = fallbackDetails?.copy(isLoading = isOnline)
+            ?: MetaDetails(item = item, isLoading = isOnline)
+        if (!isOnline) {
+            return
+        }
         detailsJob = viewModelScope.launch {
             catalogRepository.getMetaDetailsFlow(type = item.type, id = item.id, videoId = null, guessStreamPath = false)
                 .collect { details ->
                     val metaItem = details.metaItem
                     if (metaItem == null) {
-                        selectedDetails.value = MetaDetails(item = item, isLoading = true)
+                        selectedDetails.value = fallbackDetails?.copy(isLoading = true)
+                            ?: MetaDetails(item = item, isLoading = true)
                         return@collect
                     }
                     when (val content = metaItem.content) {
                         is com.stremio.core.models.LoadableMetaItem.Content.Loading -> {
-                            selectedDetails.value = MetaDetails(item = item, isLoading = true)
+                            selectedDetails.value = fallbackDetails?.copy(isLoading = true)
+                                ?: MetaDetails(item = item, isLoading = true)
                         }
                         is com.stremio.core.models.LoadableMetaItem.Content.Error -> {
-                            selectedDetails.value = MetaDetails(
-                                item = item,
-                                isLoading = false,
-                                error = content.value.message,
-                            )
+                            if (fallbackDetails != null) {
+                                selectedDetails.value = fallbackDetails.copy(isLoading = false, error = null)
+                            } else {
+                                selectedDetails.value = MetaDetails(
+                                    item = item,
+                                    isLoading = false,
+                                    error = content.value.message,
+                                )
+                            }
                         }
                         is com.stremio.core.models.LoadableMetaItem.Content.Ready -> {
                             val meta = content.value
@@ -1838,11 +2109,26 @@ class MainViewModel(
                             )
                         }
                         else -> {
-                            selectedDetails.value = MetaDetails(item = item, isLoading = true)
+                            selectedDetails.value = fallbackDetails?.copy(isLoading = true)
+                                ?: MetaDetails(item = item, isLoading = true)
                         }
                     }
                 }
         }
+    }
+
+    private fun buildMetaDetailsFromOfflineEntity(item: CatalogItem, cached: OfflineMediaMetaEntity): MetaDetails {
+        val base = cached.toMetaDetails()
+        return base.copy(
+            item = base.item.copy(
+                name = cached.name.ifBlank { item.name },
+                poster = base.item.poster ?: item.poster,
+                background = base.item.background ?: item.background,
+                releaseInfo = base.item.releaseInfo ?: item.releaseInfo,
+                imdbRating = base.item.imdbRating ?: item.imdbRating,
+            ),
+            year = base.year ?: item.releaseInfo,
+        )
     }
 
     fun closeDetails() {
@@ -1973,17 +2259,6 @@ class MainViewModel(
         }
     }
 
-    fun loginWithFacebook(token: String) {
-        authInFlight = true
-        account.value = account.value.copy(isLoading = true, error = null)
-        viewModelScope.launch {
-            runCatching { authRepository.loginWithFacebook(token) }.onFailure {
-                authInFlight = false
-                account.value = account.value.copy(isLoading = false, error = it.message ?: "Facebook login failed")
-            }
-        }
-    }
-
     fun signup(email: String, password: String, marketingConsent: Boolean) {
         authInFlight = true
         account.value = account.value.copy(isLoading = true, error = null)
@@ -1998,19 +2273,14 @@ class MainViewModel(
     fun logout() {
         viewModelScope.launch { runCatching { authRepository.logout() } }
         authRepository.clearSavedSession()
+        hasSavedAccount.value = false
         account.value = AccountUiState()
         refreshLibrary()
         com.posthog.PostHog.reset()
-        com.google.firebase.crashlytics.FirebaseCrashlytics.getInstance().setUserId("")
     }
 
     fun clearAccountError() {
         account.value = account.value.copy(error = null)
-    }
-
-    fun setAccountError(message: String) {
-        authInFlight = false
-        account.value = account.value.copy(isLoading = false, error = message)
     }
 
     fun refreshLibrary() {
@@ -2096,4 +2366,817 @@ class MainViewModel(
         val digest = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
         return digest.joinToString("") { "%02x".format(it) }
     }
+
+    // -------------------------------------------------------------------------
+    // Offline Downloads & Playback
+    // -------------------------------------------------------------------------
+
+    fun playOfflineDownload(item: DownloadItemEntity) {
+        if (!item.isPlayableOffline) return
+        playJob?.cancel()
+        subtitleObserverJob?.cancel()
+        noSeedsPollJob?.cancel()
+        playJob = viewModelScope.launch {
+            val engine = PlayerEngine.fromProfileValue(profileSettings.value?.playerType)
+            val subtitles = withContext(Dispatchers.IO) {
+                downloadQueueManager.database.getSubtitlesForVideo(item.videoId)
+            }
+            val loaded = playbackRepository.loadOfflineDownload(
+                item = item,
+                offlineSubtitles = subtitles,
+                engine = engine,
+            )
+            if (!loaded) {
+                Timber.e("Failed to load offline download for videoId=${item.videoId}")
+                return@launch
+            }
+            activeOfflineDownload = item
+            smartNextEpisodeTriggeredForVideoId = null
+            lastPlayedOption = null
+            nextVideo.value = null
+            showNextVideoPopup.value = false
+            dismissedNextVideoId = null
+            lastTimeReportMs = 0L
+            showNoSeedsBanner.value = false
+            noSeedsReason.value = null
+            unhealthySinceMs = null
+            streams.value = streams.value.copy(isResolving = false, isOpen = false)
+            selectedDetails.value = null
+            playerOpen.value = true
+        }
+    }
+
+    private val torrentFamilyPrefs by lazy {
+        appContext.getSharedPreferences("stremio_torrent_families", Context.MODE_PRIVATE)
+    }
+
+    fun getPreferredTorrentFamily(metaId: String, season: Int?): TorrentFamily? {
+        val key = "${metaId}:${season ?: 0}"
+        val seasonSpecific = torrentFamilyPrefs.getString(key, null)
+        val raw = seasonSpecific ?: if (season != null) torrentFamilyPrefs.getString("${metaId}:0", null) else null
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val parts = raw.split("|||")
+            if (parts.size >= 8) {
+                TorrentFamily(
+                    metaId = parts[0],
+                    season = parts[1].toIntOrNull(),
+                    addonTitle = parts[2].takeIf { it.isNotBlank() },
+                    quality = parts[3].takeIf { it.isNotBlank() },
+                    bingeGroup = parts[4].takeIf { it.isNotBlank() },
+                    releaseGroup = parts[5].takeIf { it.isNotBlank() },
+                    hasDualAudio = parts[6].toBooleanStrictOrNull() ?: false,
+                    isDirectOrDebrid = parts[7].toBooleanStrictOrNull() ?: false,
+                    sampleStreamName = parts.getOrNull(8) ?: "",
+                    sampleDescription = parts.getOrNull(9) ?: "",
+                )
+            } else null
+        }.getOrNull()
+    }
+
+    fun setPreferredTorrentFamily(family: TorrentFamily) {
+        val key = "${family.metaId}:${family.season ?: 0}"
+        val serialized = listOf(
+            family.metaId,
+            family.season?.toString() ?: "0",
+            family.addonTitle ?: "",
+            family.quality ?: "",
+            family.bingeGroup ?: "",
+            family.releaseGroup ?: "",
+            family.hasDualAudio.toString(),
+            family.isDirectOrDebrid.toString(),
+            family.sampleStreamName,
+            family.sampleDescription,
+        ).joinToString("|||")
+        torrentFamilyPrefs.edit()
+            .putString(key, serialized)
+            .putString("${family.metaId}:0", serialized)
+            .apply()
+    }
+
+    private fun findMatchingStreamForFamily(
+        options: List<StreamOption>,
+        family: TorrentFamily,
+    ): StreamOption? {
+        val downloadable = options.filter { it.isDownloadable }
+        if (downloadable.isEmpty()) return null
+
+        return downloadable.sortedWith(
+            compareByDescending<StreamOption> { opt ->
+                // 1. Exact bingeGroup match (Stremio core's native series pack grouping)
+                !family.bingeGroup.isNullOrBlank() &&
+                    opt.core.stream.behaviorHints.bingeGroup == family.bingeGroup
+            }
+                .thenByDescending { opt ->
+                    // 2. Exact release group match (e.g. [SubsPlease], [Judas], etc.)
+                    family.releaseGroup != null && (
+                        (opt.description?.contains(family.releaseGroup, ignoreCase = true) == true) ||
+                        opt.name.contains(family.releaseGroup, ignoreCase = true)
+                    )
+                }
+                .thenByDescending { opt ->
+                    // 3. Audio setup match (dual audio vs original)
+                    val optDual = isDualAudio(opt.name, opt.description)
+                    if (family.hasDualAudio) optDual else !optDual
+                }
+                .thenByDescending { opt ->
+                    // 4. Same addon provider title
+                    !family.addonTitle.isNullOrBlank() && opt.addonTitle.equals(family.addonTitle, ignoreCase = true)
+                }
+                .thenByDescending { opt ->
+                    // 5. Target video quality
+                    family.quality != null && opt.quality.equals(family.quality, ignoreCase = true)
+                }
+                .thenByDescending { opt ->
+                    // 6. Direct HTTP/Debrid vs Torrent match
+                    val isDirect = opt.core.stream.source !is com.stremio.core.types.resource.Stream.Source.Tramvai
+                    isDirect == family.isDirectOrDebrid
+                }
+                .thenByDescending { opt ->
+                    parseSeedCount(opt.seeds)
+                }
+        ).firstOrNull()
+    }
+
+    private fun isExactFamilyMatch(option: StreamOption?, family: TorrentFamily): Boolean {
+        if (option == null) return false
+        if (!family.bingeGroup.isNullOrBlank() && option.core.stream.behaviorHints.bingeGroup == family.bingeGroup) {
+            return true
+        }
+        if (family.releaseGroup != null) {
+            val hasGroup = option.name.contains(family.releaseGroup, ignoreCase = true) ||
+                (option.description?.contains(family.releaseGroup, ignoreCase = true) == true)
+            if (hasGroup) return true
+        }
+        return false
+    }
+
+    private fun isCompatibleFamilyMatch(option: StreamOption?, family: TorrentFamily): Boolean {
+        if (option == null) return false
+        val audioMatch = family.hasDualAudio == isDualAudio(option.name, option.description)
+        val qualityMatch = family.quality == null || option.quality.equals(family.quality, ignoreCase = true)
+        return audioMatch && qualityMatch
+    }
+
+    fun downloadStream(option: StreamOption) {
+        val currentStreams = streams.value
+        val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
+        val isSeries = item.type == "series"
+        val videoId = if (isSeries) (currentStreams.selectedVideoId ?: return) else item.id
+        val epOpt = if (isSeries) {
+            currentStreams.episodes.firstOrNull { it.videoId == videoId }
+                ?: EpisodeOption(
+                    videoId = videoId,
+                    season = 1,
+                    episode = 1,
+                    title = currentStreams.selectedEpisodeLabel ?: item.name,
+                    thumbnail = null,
+                    releaseDate = null,
+                    watched = false,
+                    isCurrent = false,
+                )
+        } else {
+            null
+        }
+
+        // Save chosen stream as the preferred torrent family for this series/season
+        val family = option.toTorrentFamily(item.id, epOpt?.season)
+        setPreferredTorrentFamily(family)
+
+        if (streamRequiresLocalServer(option)) {
+            viewModelScope.launch {
+                runCatching { startServerInternal() }
+            }
+        }
+
+        downloadQueueManager.enqueueDownload(
+            item = item,
+            details = selectedDetails.value,
+            episodes = currentStreams.episodes,
+            selectedEpisode = epOpt,
+            option = option,
+        )
+
+        val toastLabel = epOpt?.let { "E${it.episode} - ${it.title}" } ?: item.name
+        android.widget.Toast.makeText(
+            appContext,
+            "Download started: $toastLabel",
+            android.widget.Toast.LENGTH_SHORT
+        ).show()
+
+        streams.value = streams.value.copy(
+            forDownloadMode = false,
+            promptTorrentFamilyNotice = false,
+        )
+        if (isSeries) {
+            backToEpisodes()
+        } else {
+            closeStreams()
+        }
+    }
+
+    private val streamResolutionMutex = Mutex()
+
+    private suspend fun resolveDownloadableStreams(
+        type: String,
+        id: String,
+        videoId: String?,
+        guessStreamPath: Boolean,
+        timeoutMs: Long = 18_000L,
+        preferredFamily: TorrentFamily? = null,
+    ): List<StreamOption> = streamResolutionMutex.withLock {
+        coroutineScope {
+            var latestDownloadable: List<StreamOption> = emptyList()
+            var firstDownloadableAtMs = 0L
+            var allAddonsDone = false
+
+            val collectorJob = launch {
+                catalogRepository.getMetaDetailsFlow(
+                    type = type,
+                    id = id,
+                    videoId = videoId,
+                    guessStreamPath = guessStreamPath,
+                ).collect { details ->
+                    val downloadable = catalogRepository.extractStreams(details)
+                        .mapIndexed { index, coreStream -> buildStreamOption(index, coreStream) }
+                        .filter { it.isDownloadable }
+                    if (downloadable.isNotEmpty()) {
+                        latestDownloadable = downloadable
+                        if (firstDownloadableAtMs == 0L) {
+                            firstDownloadableAtMs = System.currentTimeMillis()
+                        }
+                    }
+                    allAddonsDone = details.streams.isNotEmpty() &&
+                        details.streams.none { it.content is com.stremio.core.models.LoadableStreams.Content.Loading }
+                }
+            }
+
+            withTimeoutOrNull(timeoutMs) {
+                while (true) {
+                    val hasStreams = latestDownloadable.isNotEmpty()
+                    val hasExactFamilyMatch = preferredFamily != null &&
+                        latestDownloadable.any { isExactFamilyMatch(it, preferredFamily) }
+                    val settleThresholdMs = if (hasExactFamilyMatch) 1_200L else 3_000L
+                    val settled = firstDownloadableAtMs > 0L &&
+                        (System.currentTimeMillis() - firstDownloadableAtMs) >= settleThresholdMs
+                    if (hasStreams && (allAddonsDone || settled)) {
+                        break
+                    }
+                    if (allAddonsDone && !hasStreams) {
+                        break
+                    }
+                    delay(200)
+                }
+            }
+            collectorJob.cancel()
+            latestDownloadable
+        }
+    }
+
+    fun requestMovieDownload(item: CatalogItem) {
+        val existing = downloadQueueManager.database.getDownloadItem(item.id)
+        if (existing != null) {
+            if (existing.isPlayableOffline) {
+                playOfflineDownload(existing)
+                return
+            } else if (existing.status == DownloadStatus.COMPLETED) {
+                downloadQueueManager.deleteDownload(item.id)
+            }
+        }
+        streamsJob?.cancel()
+        streamsJob = launchStreamsMenuJob(item, forDownloadMode = true)
+    }
+
+    fun requestEpisodeDownload(episode: EpisodeOption) {
+        val currentStreams = streams.value
+        val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
+        val existing = downloadQueueManager.database.getDownloadItem(episode.videoId)
+        if (existing != null) {
+            when (existing.status) {
+                DownloadStatus.COMPLETED -> {
+                    if (existing.isPlayableOffline) {
+                        playOfflineDownload(existing)
+                        return
+                    } else {
+                        downloadQueueManager.deleteDownload(episode.videoId)
+                    }
+                }
+                DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
+                    downloadQueueManager.pauseDownload(episode.videoId)
+                    return
+                }
+                DownloadStatus.PAUSED, DownloadStatus.FAILED -> {
+                    downloadQueueManager.resumeDownload(episode.videoId)
+                    return
+                }
+            }
+        }
+
+        // Ignore duplicate tap if already resolving this episode
+        if (episode.videoId in currentStreams.resolvingDownloadVideoIds) {
+            return
+        }
+
+        val isAskEveryTime = downloadQueueManager.triggerModeFlow.value == DownloadTriggerMode.ASK_EVERY_TIME
+        val savedFamily = getPreferredTorrentFamily(item.id, episode.season)
+
+        // If Ask Every Time or no torrent family has been chosen yet: PROMPT ONCE!
+        if (isAskEveryTime || savedFamily == null || currentStreams.forDownloadMode) {
+            streams.value = streams.value.copy(
+                forDownloadMode = true,
+                promptTorrentFamilyNotice = savedFamily == null,
+            )
+            selectEpisode(episode)
+            return
+        }
+
+        // Immediately mark episode as resolving so UI shows instant "Finding stream…" feedback
+        streams.value = streams.value.copy(
+            resolvingDownloadVideoIds = streams.value.resolvingDownloadVideoIds + episode.videoId
+        )
+
+        // We have a chosen torrent family: check for exact/compatible match or prompt
+        viewModelScope.launch {
+            try {
+                runCatching { startServerInternal() }
+                val resolvedOptions = resolveDownloadableStreams(
+                    type = item.type,
+                    id = item.id,
+                    videoId = episode.videoId,
+                    guessStreamPath = false,
+                    timeoutMs = 18_000L,
+                    preferredFamily = savedFamily,
+                )
+                val downloadable = resolvedOptions.filter { it.isDownloadable }
+                if (downloadable.isEmpty()) {
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(
+                            appContext,
+                            "No downloadable streams found for Episode ${episode.episode}",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                    streams.value = streams.value.copy(
+                        forDownloadMode = true,
+                        promptTorrentFamilyNotice = true,
+                    )
+                    selectEpisode(episode)
+                    return@launch
+                }
+
+                val bestMatch = findMatchingStreamForFamily(downloadable, savedFamily)
+                val isExact = isExactFamilyMatch(bestMatch, savedFamily)
+                val isCompatible = isCompatibleFamilyMatch(bestMatch, savedFamily)
+
+                if (bestMatch != null && (isExact || isCompatible)) {
+                    downloadQueueManager.enqueueDownload(
+                        item = item,
+                        details = selectedDetails.value,
+                        episodes = currentStreams.episodes,
+                        selectedEpisode = episode,
+                        option = bestMatch,
+                    )
+                } else {
+                    // No exact or compatible match found: inform user and let them choose
+                    withContext(Dispatchers.Main) {
+                        android.widget.Toast.makeText(
+                            appContext,
+                            "No exact stream found for your torrent family on Episode ${episode.episode}. Please pick an alternative stream.",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    streams.value = streams.value.copy(
+                        forDownloadMode = true,
+                        promptTorrentFamilyNotice = true,
+                    )
+                    selectEpisode(episode)
+                }
+            } finally {
+                streams.value = streams.value.copy(
+                    resolvingDownloadVideoIds = streams.value.resolvingDownloadVideoIds - episode.videoId
+                )
+            }
+        }
+    }
+
+    fun downloadSeason(season: Int) {
+        val currentStreams = streams.value
+        val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
+        val episodesInSeason = currentStreams.episodes
+            .filter { it.season == season }
+            .sortedBy { it.episode }
+        if (episodesInSeason.isEmpty()) return
+
+        val episodesToDownload = episodesInSeason.filter { ep ->
+            val existing = downloadQueueManager.database.getDownloadItem(ep.videoId)
+            existing == null || !(existing.status == DownloadStatus.COMPLETED && existing.isPlayableOffline)
+        }
+        if (episodesToDownload.isEmpty()) return
+
+        val storageStats = StorageVolumeManager(appContext).getStorageStats()
+        streams.value = streams.value.copy(
+            seasonDownloadConfirmation = SeasonDownloadConfirmationState(
+                season = season,
+                episodesToDownload = episodesToDownload,
+                isLoadingStreams = true,
+                freeSpaceBytes = storageStats.freeSpaceBytes,
+                totalSpaceBytes = storageStats.totalSpaceBytes,
+            )
+        )
+
+        viewModelScope.launch {
+            runCatching { startServerInternal() }
+            val refEpisode = episodesToDownload.first()
+            val resolvedOptions = resolveDownloadableStreams(
+                type = item.type,
+                id = item.id,
+                videoId = refEpisode.videoId,
+                guessStreamPath = false,
+                timeoutMs = 16_000L,
+            )
+            val downloadable = resolvedOptions.filter { it.isDownloadable }
+            val savedFamily = getPreferredTorrentFamily(item.id, season)
+            val defaultOption = if (savedFamily != null) {
+                findMatchingStreamForFamily(downloadable, savedFamily) ?: downloadable.firstOrNull()
+            } else {
+                pickBestStreamForDownload(downloadable, downloadQueueManager.preferredDownloadQualityFlow.value)
+                    ?: downloadable.firstOrNull()
+            }
+
+            streams.value = streams.value.copy(
+                seasonDownloadConfirmation = streams.value.seasonDownloadConfirmation?.copy(
+                    availableStreams = downloadable,
+                    selectedOption = defaultOption,
+                    isLoadingStreams = false,
+                )
+            )
+        }
+    }
+
+    fun selectSeasonDownloadOption(option: StreamOption) {
+        val current = streams.value.seasonDownloadConfirmation ?: return
+        streams.value = streams.value.copy(
+            seasonDownloadConfirmation = current.copy(selectedOption = option)
+        )
+    }
+
+    fun cancelSeasonDownload() {
+        streams.value = streams.value.copy(seasonDownloadConfirmation = null)
+    }
+
+    fun confirmSeasonDownload() {
+        val conf = streams.value.seasonDownloadConfirmation ?: return
+        val chosenOption = conf.selectedOption ?: return
+        val currentStreams = streams.value
+        val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
+
+        // Save chosen family for this season & series
+        val family = chosenOption.toTorrentFamily(item.id, conf.season)
+        setPreferredTorrentFamily(family)
+        streams.value = streams.value.copy(seasonDownloadConfirmation = null)
+
+        seasonDownloadJob?.cancel()
+        seasonDownloadJob = viewModelScope.launch {
+            runCatching { startServerInternal() }
+            val missingStreamEpisodes = mutableListOf<Int>()
+            val fallbackEpisodes = mutableListOf<Int>()
+            var queuedCount = 0
+
+            for (ep in conf.episodesToDownload) {
+                val existing = downloadQueueManager.database.getDownloadItem(ep.videoId)
+                if (existing != null &&
+                    ((existing.status == DownloadStatus.COMPLETED && existing.isPlayableOffline) ||
+                        existing.status == DownloadStatus.DOWNLOADING ||
+                        existing.status == DownloadStatus.QUEUED)
+                ) {
+                    continue
+                }
+                val options = resolveDownloadableStreams(
+                    type = item.type,
+                    id = item.id,
+                    videoId = ep.videoId,
+                    guessStreamPath = false,
+                    timeoutMs = 15_000L,
+                )
+                if (options.isEmpty()) {
+                    missingStreamEpisodes.add(ep.episode)
+                    continue
+                }
+
+                val matched = findMatchingStreamForFamily(options, family)
+                val isExact = isExactFamilyMatch(matched, family)
+                val isCompatible = isCompatibleFamilyMatch(matched, family)
+
+                val chosen = if (matched != null && (isExact || isCompatible)) {
+                    matched
+                } else {
+                    val fallback = matched ?: pickBestStreamForDownload(
+                        options = options,
+                        targetQuality = family.quality ?: downloadQueueManager.preferredDownloadQualityFlow.value,
+                        preferredBingeGroup = family.bingeGroup,
+                        preferredAddonTitle = family.addonTitle,
+                    )
+                    if (fallback != null) {
+                        fallbackEpisodes.add(ep.episode)
+                    }
+                    fallback
+                }
+
+                if (chosen == null) {
+                    missingStreamEpisodes.add(ep.episode)
+                    continue
+                }
+
+                downloadQueueManager.enqueueDownload(
+                    item = item,
+                    details = selectedDetails.value,
+                    episodes = currentStreams.episodes,
+                    selectedEpisode = ep,
+                    option = chosen,
+                )
+                queuedCount++
+            }
+
+            withContext(Dispatchers.Main) {
+                val msg = buildString {
+                    append("Season ${conf.season}: $queuedCount episode${if (queuedCount == 1) "" else "s"} queued.")
+                    if (missingStreamEpisodes.isNotEmpty()) {
+                        append(" Ep ${missingStreamEpisodes.joinToString()} had no streams.")
+                    }
+                    if (fallbackEpisodes.isNotEmpty()) {
+                        append(" (Ep ${fallbackEpisodes.joinToString()} used fallback stream).")
+                    }
+                }
+                android.widget.Toast.makeText(appContext, msg, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    fun toggleEpisodeWatched(episode: EpisodeOption) {
+        val currentStreams = streams.value
+        val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
+        val newWatched = !episode.watched
+
+        val updatedEpisodes = currentStreams.episodes.map { ep ->
+            if (ep.videoId == episode.videoId) ep.copy(watched = newWatched) else ep
+        }
+        streams.value = currentStreams.copy(episodes = updatedEpisodes)
+
+        val coreVideos = catalogRepository.extractVideos(core.getMetaDetails())
+        val matchingVideo = coreVideos.firstOrNull { it.id == episode.videoId }
+        if (matchingVideo != null) {
+            core.markVideoAsWatched(matchingVideo, newWatched)
+            viewModelScope.launch {
+                runCatching { core.syncLibrary() }
+            }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val cachedMeta = downloadQueueManager.database.getMediaMeta(item.id)
+            if (cachedMeta != null) {
+                val updatedCachedEpisodes = cachedMeta.episodes.map { ep ->
+                    if (ep.videoId == episode.videoId) ep.copy(watched = newWatched) else ep
+                }
+                downloadQueueManager.database.upsertMediaMeta(
+                    cachedMeta.copy(
+                        episodes = updatedCachedEpisodes,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+            }
+        }
+    }
+
+    fun markSeasonWatched(season: Int, watched: Boolean = true) {
+        val currentStreams = streams.value
+        val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
+
+        val updatedEpisodes = currentStreams.episodes.map { ep ->
+            if (ep.season == season) ep.copy(watched = watched) else ep
+        }
+        streams.value = currentStreams.copy(episodes = updatedEpisodes)
+
+        core.markSeasonAsWatched(season, watched)
+        viewModelScope.launch {
+            runCatching { core.syncLibrary() }
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val cachedMeta = downloadQueueManager.database.getMediaMeta(item.id)
+            if (cachedMeta != null) {
+                val updatedCachedEpisodes = cachedMeta.episodes.map { ep ->
+                    if (ep.season == season) ep.copy(watched = watched) else ep
+                }
+                downloadQueueManager.database.upsertMediaMeta(
+                    cachedMeta.copy(
+                        episodes = updatedCachedEpisodes,
+                        updatedAt = System.currentTimeMillis(),
+                    )
+                )
+            }
+        }
+    }
+
+    private fun maybeAutoDownloadNextEpisode(currentOffline: DownloadItemEntity) {
+        if (!watchProgressSyncManager.isOnlineFlow.value) return
+        val season = currentOffline.season ?: return
+        val episode = currentOffline.episode ?: return
+        val seriesEpisodes = parseOfflineEpisodesForSeries(currentOffline.metaId)
+        val nextEp = seriesEpisodes.firstOrNull { it.season == season && it.episode == episode + 1 }
+            ?: seriesEpisodes.firstOrNull { it.season == season + 1 && it.episode == 1 }
+        val nextVideoId = nextEp?.videoId ?: "${currentOffline.metaId}:$season:${episode + 1}"
+        if (downloadQueueManager.database.getDownloadItem(nextVideoId) != null) return
+
+        viewModelScope.launch {
+            runCatching { startServerInternal() }
+            val options = resolveDownloadableStreams(
+                type = "series",
+                id = currentOffline.metaId,
+                videoId = nextVideoId,
+                guessStreamPath = false,
+                timeoutMs = 18_000L,
+            )
+            if (options.isEmpty()) return@launch
+
+            val chosen = pickBestStreamForDownload(
+                options = options,
+                targetQuality = currentOffline.quality ?: downloadQueueManager.preferredDownloadQualityFlow.value,
+                preferredBingeGroup = currentOffline.bingeGroup,
+                preferredAddonTitle = currentOffline.addonTitle,
+            ) ?: return@launch
+
+            val cachedMeta = downloadQueueManager.database.getMediaMeta(currentOffline.metaId)
+            val catalogItem = cachedMeta?.toCatalogItem() ?: CatalogItem(
+                id = currentOffline.metaId,
+                type = "series",
+                name = currentOffline.seriesName.ifBlank { currentOffline.title },
+                poster = null,
+                background = null,
+                releaseInfo = null,
+                imdbRating = null,
+            )
+            val selectedEp = nextEp ?: EpisodeOption(
+                videoId = nextVideoId,
+                season = season,
+                episode = episode + 1,
+                title = "Episode ${episode + 1}",
+                thumbnail = null,
+                releaseDate = null,
+                watched = false,
+                isCurrent = false,
+            )
+
+            downloadQueueManager.enqueueDownload(
+                item = catalogItem,
+                details = cachedMeta?.toMetaDetails(),
+                episodes = seriesEpisodes,
+                selectedEpisode = selectedEp,
+                option = chosen,
+            )
+        }
+    }
+
+    private fun findNextDownloadedEpisode(currentOffline: DownloadItemEntity): DownloadItemEntity? {
+        if (currentOffline.type != "series") return null
+        val curSeason = currentOffline.season ?: return null
+        val curEp = currentOffline.episode ?: return null
+        val candidates = downloadQueueManager.downloadsFlow.value
+            .filter {
+                it.metaId == currentOffline.metaId && it.isPlayableOffline
+            }
+            .sortedWith(compareBy<DownloadItemEntity> { it.season ?: 0 }.thenBy { it.episode ?: 0 })
+        return candidates.firstOrNull {
+            val s = it.season ?: 0
+            val e = it.episode ?: 0
+            (s == curSeason && e > curEp) || (s > curSeason)
+        }
+    }
+
+    private fun pickBestStreamForDownload(
+        options: List<StreamOption>,
+        targetQuality: String,
+        preferredBingeGroup: String? = null,
+        preferredAddonTitle: String? = null,
+    ): StreamOption? {
+        val downloadable = options.filter { it.isDownloadable }
+        if (downloadable.isEmpty()) return null
+        return downloadable.sortedWith(
+            compareByDescending<StreamOption> { opt ->
+                !preferredBingeGroup.isNullOrBlank() &&
+                    opt.core.stream.behaviorHints.bingeGroup == preferredBingeGroup
+            }
+                .thenByDescending { opt ->
+                    !preferredAddonTitle.isNullOrBlank() && opt.addonTitle == preferredAddonTitle
+                }
+                .thenByDescending { opt ->
+                    val isDirect = opt.core.stream.source !is com.stremio.core.types.resource.Stream.Source.Tramvai
+                    when {
+                        isDirect -> 2
+                        parseSeedCount(opt.seeds) > 0 -> 2
+                        opt.seeds == null -> 1
+                        else -> 0
+                    }
+                }
+                .thenByDescending { opt ->
+                    qualityScore(opt.quality, targetQuality)
+                }
+                .thenByDescending { opt ->
+                    // Prefer direct HTTP/Debrid links over BitTorrent when quality matches
+                    opt.core.stream.source !is com.stremio.core.types.resource.Stream.Source.Tramvai
+                }
+                .thenByDescending { opt ->
+                    parseSeedCount(opt.seeds)
+                }
+        ).firstOrNull()
+    }
+
+    private fun qualityScore(streamQuality: String?, targetQuality: String): Int {
+        val q = (streamQuality ?: "").lowercase()
+        val target = targetQuality.lowercase()
+        val rank = when {
+            q.contains("2160") || q.contains("4k") || q.contains("uhd") -> 4
+            q.contains("1080") || q.contains("fhd") -> 3
+            q.contains("720") || q.contains("hd") -> 2
+            q.contains("480") || q.contains("sd") -> 1
+            else -> 2
+        }
+        val targetRank = when {
+            target.contains("2160") || target.contains("4k") -> 4
+            target.contains("1080") -> 3
+            target.contains("720") -> 2
+            target.contains("480") -> 1
+            else -> 3
+        }
+        return when {
+            rank == targetRank -> 100
+            rank < targetRank -> 80 - (targetRank - rank) * 15
+            else -> 60 - (rank - targetRank) * 15
+        }
+    }
+
+    private fun parseSeedCount(seeds: String?): Int {
+        if (seeds.isNullOrBlank()) return 0
+        val digits = Regex("\\d+").find(seeds)?.value ?: return 0
+        return digits.toIntOrNull() ?: 0
+    }
+
+    private fun parseOfflineEpisodesForSeries(metaId: String): List<EpisodeOption> {
+        val byVideoId = LinkedHashMap<String, EpisodeOption>()
+        val cachedMeta = downloadQueueManager.database.getMediaMeta(metaId)
+        for (ep in cachedMeta?.episodes.orEmpty()) {
+            byVideoId[ep.videoId] = ep
+        }
+        val downloadedForSeries = downloadQueueManager.downloadsFlow.value.filter { it.metaId == metaId }
+        for (dl in downloadedForSeries) {
+            val existing = byVideoId[dl.videoId]
+            byVideoId[dl.videoId] = EpisodeOption(
+                videoId = dl.videoId,
+                season = dl.season ?: existing?.season ?: 1,
+                episode = dl.episode ?: existing?.episode ?: 1,
+                title = dl.title.ifBlank { existing?.title ?: "Episode" },
+                thumbnail = dl.bestThumbModel ?: existing?.thumbnail,
+                releaseDate = existing?.releaseDate,
+                watched = dl.watchedCompletedAt != null || (existing?.watched == true),
+                isCurrent = existing?.isCurrent ?: false,
+            )
+        }
+        return byVideoId.values.sortedWith(compareBy<EpisodeOption> { it.season }.thenBy { it.episode })
+    }
+
+    fun openSeriesDownloadsDetails(group: OfflineSeriesGroup) {
+        val item = group.meta?.toCatalogItem() ?: CatalogItem(
+            id = group.metaId,
+            type = "series",
+            name = group.seriesName,
+            poster = group.posterModel,
+            background = group.backdropModel,
+            releaseInfo = null,
+            imdbRating = null,
+        )
+        openDetails(item)
+    }
+
+    fun pauseDownload(videoId: String) = downloadQueueManager.pauseDownload(videoId)
+
+    fun resumeDownload(videoId: String) = downloadQueueManager.resumeDownload(videoId)
+
+    fun deleteDownload(videoId: String) = downloadQueueManager.deleteDownload(videoId)
+
+    fun deleteSeriesDownloads(metaId: String) = downloadQueueManager.deleteSeriesDownloads(metaId)
+
+    fun pauseAllDownloads() = downloadQueueManager.pauseAllDownloads()
+
+    fun resumeAllDownloads() = downloadQueueManager.resumeAllDownloads()
+
+    fun deleteAllDownloads() = downloadQueueManager.deleteAllDownloads()
+
+    fun setDownloadWifiOnly(enabled: Boolean) = downloadQueueManager.setWifiOnly(enabled)
+
+    fun setDownloadTriggerMode(mode: DownloadTriggerMode) = downloadQueueManager.setTriggerMode(mode)
+
+    fun setPreferredDownloadQuality(quality: String) = downloadQueueManager.setPreferredDownloadQuality(quality)
+
+    fun setSmartAutoDeleteWatched(enabled: Boolean) = downloadQueueManager.setSmartAutoDeleteWatched(enabled)
+
+    fun setSmartDownloadNextEpisode(enabled: Boolean) = downloadQueueManager.setSmartDownloadNextEpisode(enabled)
 }

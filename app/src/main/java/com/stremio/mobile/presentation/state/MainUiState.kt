@@ -2,9 +2,13 @@ package com.stremio.mobile.presentation.state
 
 import com.stremio.mobile.core.theme.AppFont
 import com.stremio.mobile.data.model.CatalogShelf
+import com.stremio.mobile.data.model.DownloadItemEntity
+import com.stremio.mobile.data.model.DownloadTriggerMode
 import com.stremio.mobile.data.model.LiquidGlassTuning
 import com.stremio.mobile.data.model.LIQUID_GLASS_RECOMMENDED_GLOBAL_ALPHA
 import com.stremio.mobile.data.model.MetaDetails
+import com.stremio.mobile.data.model.OfflineSeriesGroup
+import com.stremio.mobile.data.model.StorageStats
 import com.stremio.mobile.server.StreamingServerState
 import com.stremio.mobile.update.UpdateState
 
@@ -65,4 +69,17 @@ data class MainUiState(
     val liquidGlassTuning: LiquidGlassTuning = LiquidGlassTuning(),
     val updateState: UpdateState = UpdateState.Idle,
     val isAutoUpdateEnabled: Boolean = true,
+    val isDeviceOnline: Boolean = true,
+    val hasSavedAccount: Boolean = false,
+    val downloads: List<DownloadItemEntity> = emptyList(),
+    val downloadsByVideoId: Map<String, DownloadItemEntity> = emptyMap(),
+    val seriesDownloadGroups: List<OfflineSeriesGroup> = emptyList(),
+    val movieDownloads: List<DownloadItemEntity> = emptyList(),
+    val storageStats: StorageStats = StorageStats(),
+    val downloadWifiOnly: Boolean = false,
+    val downloadTriggerMode: DownloadTriggerMode = DownloadTriggerMode.QUICK_DOWNLOAD,
+    val preferredDownloadQuality: String = "1080p",
+    val smartAutoDeleteWatched: Boolean = false,
+    val smartDownloadNextEpisode: Boolean = true,
+    val searchHistory: List<String> = emptyList(),
 )

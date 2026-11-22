@@ -41,12 +41,17 @@ sealed interface UpdateState {
 
 class UpdateRepository(private val context: Context) {
     suspend fun check(): UpdateState = withContext(Dispatchers.IO) {
-        val connection = (URL(LATEST_RELEASE_URL).openConnection() as HttpURLConnection).apply {
+        val repo = BuildConfig.UPDATE_GITHUB_REPO.trim().trim('/')
+        if (repo.isEmpty()) {
+            return@withContext UpdateState.Error("In-app updates are not configured for this build.")
+        }
+        val latestReleaseUrl = "https://api.github.com/repos/$repo/releases/latest"
+        val connection = (URL(latestReleaseUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 10_000
             readTimeout = 10_000
             setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("User-Agent", "StremioMobile/${BuildConfig.VERSION_NAME}")
+            setRequestProperty("User-Agent", "Almio/${BuildConfig.VERSION_NAME}")
         }
 
         connection.use {
@@ -113,7 +118,7 @@ class UpdateRepository(private val context: Context) {
             connectTimeout = 15_000
             readTimeout = 30_000
             setRequestProperty("Accept", "application/vnd.android.package-archive")
-            setRequestProperty("User-Agent", "StremioMobile/${BuildConfig.VERSION_NAME}")
+            setRequestProperty("User-Agent", "Almio/${BuildConfig.VERSION_NAME}")
         }
 
         connection.use {
@@ -174,7 +179,7 @@ class UpdateRepository(private val context: Context) {
             connectTimeout = 10_000
             readTimeout = 10_000
             setRequestProperty("Accept", "text/plain")
-            setRequestProperty("User-Agent", "StremioMobile/${BuildConfig.VERSION_NAME}")
+            setRequestProperty("User-Agent", "Almio/${BuildConfig.VERSION_NAME}")
         }
 
         return connection.use {
@@ -227,7 +232,6 @@ class UpdateRepository(private val context: Context) {
     )
 
     companion object {
-        private const val LATEST_RELEASE_URL = "https://api.github.com/repos/perpetus/stremio-android/releases/latest"
         private val SEMVER_REGEX = Regex("""\d+\.\d+\.\d+""")
     }
 }

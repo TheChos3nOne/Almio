@@ -69,7 +69,11 @@ import com.stremio.mobile.presentation.components.GlobalUiTheme
 import com.stremio.mobile.presentation.components.LocalGlassAlpha
 import com.stremio.mobile.core.theme.*
 import com.stremio.mobile.data.model.CatalogItem
+import com.stremio.mobile.data.model.DownloadItemEntity
+import com.stremio.mobile.data.model.DownloadStatus
+import com.stremio.mobile.data.model.DownloadTriggerMode
 import com.stremio.mobile.data.model.LiquidGlassTuning
+import com.stremio.mobile.data.model.OfflineSeriesGroup
 import com.stremio.mobile.presentation.components.*
 import com.stremio.mobile.presentation.navigation.AppView
 import com.stremio.mobile.presentation.navigation.toAppView
@@ -116,7 +120,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     .fillMaxSize()
                     .background(StremioBackgroundBrush),
             ) {
-            if (state.account.isAuthenticated) {
+            if (state.account.isAuthenticated || state.hasSavedAccount || state.downloads.isNotEmpty() || !state.isDeviceOnline) {
                 BoardScreen(
                     state = state,
                     onRefresh = viewModel::refreshCatalogs,
@@ -171,25 +175,41 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onDownloadAndInstallUpdate = viewModel::downloadAndInstallUpdate,
                     onInstallDownloadedUpdate = viewModel::installDownloadedUpdate,
                     onIgnoreUpdate = viewModel::ignoreUpdate,
+                    onPlayOfflineDownload = viewModel::playOfflineDownload,
+                    onPauseDownload = viewModel::pauseDownload,
+                    onResumeDownload = viewModel::resumeDownload,
+                    onDeleteDownload = viewModel::deleteDownload,
+                    onDeleteSeriesDownloads = viewModel::deleteSeriesDownloads,
+                    onOpenSeriesDetails = viewModel::openSeriesDownloadsDetails,
+                    onPauseAllDownloads = viewModel::pauseAllDownloads,
+                    onResumeAllDownloads = viewModel::resumeAllDownloads,
+                    onDeleteAllDownloads = viewModel::deleteAllDownloads,
+                    onSetDownloadWifiOnly = viewModel::setDownloadWifiOnly,
+                    onSetDownloadTriggerMode = viewModel::setDownloadTriggerMode,
+                    onSetPreferredDownloadQuality = viewModel::setPreferredDownloadQuality,
+                    onSetSmartAutoDeleteWatched = viewModel::setSmartAutoDeleteWatched,
+                    onSetSmartDownloadNextEpisode = viewModel::setSmartDownloadNextEpisode,
                 )
             } else {
                 AuthFlow(
                     isLoading = state.account.isLoading,
                     error = state.account.error,
                     onLogin = viewModel::login,
-                    onFacebookLogin = viewModel::loginWithFacebook,
-                    onFacebookLoginError = viewModel::setAccountError,
                     onSignup = viewModel::signup,
                     onClearError = viewModel::clearAccountError,
                 )
             }
 
-            if (state.account.isAuthenticated && state.isSearchOpen) {
+            if ((state.account.isAuthenticated || state.hasSavedAccount) && state.isSearchOpen) {
                 SearchResultsScreen(
                     query = state.searchQuery,
                     results = state.searchResults,
                     shelves = state.searchShelves,
+                    searchHistory = state.searchHistory,
                     onQueryChange = viewModel::search,
+                    onSubmitSearch = viewModel::submitSearch,
+                    onRemoveHistoryItem = viewModel::removeSearchHistoryItem,
+                    onClearHistory = viewModel::clearSearchHistory,
                     onOpenDetails = viewModel::openDetails,
                     onOpenDiscoverCatalog = viewModel::openDiscoverCatalog,
                     onBack = viewModel::clearSearch,
@@ -214,6 +234,12 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                         onBack = viewModel::closeDetails,
                         onToggleLibrary = { viewModel.toggleLibrary(details.item) },
                         onOpenStreams = { viewModel.openStreams(details.item) },
+                        movieDownloadItem = state.downloadsByVideoId[details.item.id],
+                        onDownloadMovie = { viewModel.requestMovieDownload(details.item) },
+                        onPlayOfflineMovie = viewModel::playOfflineDownload,
+                        onPauseMovieDownload = viewModel::pauseDownload,
+                        onResumeMovieDownload = viewModel::resumeDownload,
+                        onDeleteMovieDownload = viewModel::deleteDownload,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .clickable(
@@ -262,6 +288,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                 StreamsSheet(
                     state = streamsState,
                     preferredQuality = state.preferredQuality,
+                    downloadsByVideoId = state.downloadsByVideoId,
                     onBack = {
                         if (streamsState.isSeries && streamsState.selectedVideoId != null) {
                             viewModel.backToEpisodes()
@@ -274,6 +301,18 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onSelectSeason = viewModel::selectSeason,
                     onSelectProvider = viewModel::selectStreamProvider,
                     onSelectSortCriterion = viewModel::selectStreamSortCriterion,
+                    onDownloadStream = viewModel::downloadStream,
+                    onDownloadEpisode = viewModel::requestEpisodeDownload,
+                    onDownloadSeason = viewModel::downloadSeason,
+                    onSelectSeasonDownloadOption = viewModel::selectSeasonDownloadOption,
+                    onConfirmSeasonDownload = viewModel::confirmSeasonDownload,
+                    onCancelSeasonDownload = viewModel::cancelSeasonDownload,
+                    onToggleEpisodeWatched = viewModel::toggleEpisodeWatched,
+                    onMarkSeasonWatched = viewModel::markSeasonWatched,
+                    onPlayOfflineItem = viewModel::playOfflineDownload,
+                    onPauseDownload = viewModel::pauseDownload,
+                    onResumeDownload = viewModel::resumeDownload,
+                    onDeleteDownload = viewModel::deleteDownload,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -348,7 +387,10 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                 )
             }
 
-            if (state.server is StreamingServerState.Failed) {
+            if (state.server is StreamingServerState.Failed &&
+                state.selectedSection != MainSection.Downloads &&
+                !isPlayerOpen
+            ) {
                 val context = LocalContext.current
                 androidx.compose.material3.AlertDialog(
                     onDismissRequest = {
@@ -411,7 +453,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = update.info.releaseNotes.ifBlank { "A new version of Stremio is available." },
+                                    text = update.info.releaseNotes.ifBlank { "A new version of Almio is available." },
                                     color = MutedText,
                                     fontSize = 13.sp,
                                     lineHeight = 18.sp,
@@ -588,7 +630,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "To help us improve stability and resolve errors, this open-source client collects anonymous crash reports (via Firebase Crashlytics) and usage metrics (via PostHog).",
+                                    text = "When built with an optional analytics key (POSTHOG_API_KEY), this open-source client can collect anonymous usage metrics (via PostHog). Standard builds from source with no telemetry key send no analytics.",
                                     color = Color.White,
                                     fontSize = 13.sp,
                                     lineHeight = 18.sp
@@ -699,6 +741,20 @@ private fun BoardScreen(
     onDownloadAndInstallUpdate: (UpdateInfo) -> Unit,
     onInstallDownloadedUpdate: (File) -> Unit,
     onIgnoreUpdate: (String) -> Unit,
+    onPlayOfflineDownload: (DownloadItemEntity) -> Unit,
+    onPauseDownload: (String) -> Unit,
+    onResumeDownload: (String) -> Unit,
+    onDeleteDownload: (String) -> Unit,
+    onDeleteSeriesDownloads: (String) -> Unit,
+    onOpenSeriesDetails: (OfflineSeriesGroup) -> Unit,
+    onPauseAllDownloads: () -> Unit,
+    onResumeAllDownloads: () -> Unit,
+    onDeleteAllDownloads: () -> Unit,
+    onSetDownloadWifiOnly: (Boolean) -> Unit,
+    onSetDownloadTriggerMode: (DownloadTriggerMode) -> Unit,
+    onSetPreferredDownloadQuality: (String) -> Unit,
+    onSetSmartAutoDeleteWatched: (Boolean) -> Unit,
+    onSetSmartDownloadNextEpisode: (Boolean) -> Unit,
 ) {
     var settingsSubScreen by rememberSaveable { mutableStateOf(SettingsSubScreen.Main) }
 
@@ -786,10 +842,21 @@ private fun BoardScreen(
                     onOpenSearch = onOpenSearch,
                 )
             }
+            if (!state.isDeviceOnline &&
+                state.selectedSection != MainSection.Downloads &&
+                state.selectedSection != MainSection.Settings
+            ) {
+                item {
+                    OfflineModeBanner(
+                        downloadCount = state.downloads.count { it.status == DownloadStatus.COMPLETED },
+                        onGoToDownloads = { onSelectSection(MainSection.Downloads) },
+                    )
+                }
+            }
             when (state.selectedSection) {
                 MainSection.Home -> {
                     val featuredItems = state.boardShelves.firstOrNull()?.items?.take(5) ?: emptyList()
-                    if (featuredItems.isNotEmpty()) {
+                    if (!globalTheme.isPlayStore && featuredItems.isNotEmpty()) {
                         item(contentType = "hero") {
                             FeaturedHeroPager(
                                 items = featuredItems,
@@ -881,7 +948,8 @@ private fun BoardScreen(
                                             PosterTile(
                                                 item = item,
                                                 mode = if (item.type == "series") ShelfMode.Series else ShelfMode.Movie,
-                                                onClick = { onOpenDetails(item) }
+                                                onClick = { onOpenDetails(item) },
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
                                     }
@@ -921,7 +989,8 @@ private fun BoardScreen(
                                             PosterTile(
                                                 item = item,
                                                 mode = if (item.type == "series") ShelfMode.Series else ShelfMode.Movie,
-                                                onClick = { onOpenDetails(item) }
+                                                onClick = { onOpenDetails(item) },
+                                                modifier = Modifier.fillMaxWidth(),
                                             )
                                         }
                                     }
@@ -934,6 +1003,31 @@ private fun BoardScreen(
                     }
                 }
 
+                MainSection.Downloads -> {
+                    item {
+                        DownloadsSectionContent(
+                            allDownloads = state.downloads,
+                            seriesGroups = state.seriesDownloadGroups,
+                            movieDownloads = state.movieDownloads,
+                            storageStats = state.storageStats,
+                            smartAutoDelete = state.smartAutoDeleteWatched,
+                            onPlayOfflineItem = onPlayOfflineDownload,
+                            onPauseDownload = onPauseDownload,
+                            onResumeDownload = onResumeDownload,
+                            onDeleteDownload = onDeleteDownload,
+                            onDeleteSeries = onDeleteSeriesDownloads,
+                            onPauseAll = onPauseAllDownloads,
+                            onResumeAll = onResumeAllDownloads,
+                            onOpenDetails = onOpenDetails,
+                            onOpenDownloadSettings = {
+                                onSelectSection(MainSection.Settings)
+                                settingsSubScreen = SettingsSubScreen.Downloads
+                            },
+                            onExploreCatalog = { onSelectSection(MainSection.Discover) },
+                        )
+                    }
+                }
+
                 MainSection.Settings -> {
                     when (settingsSubScreen) {
                         SettingsSubScreen.Main -> {
@@ -942,6 +1036,25 @@ private fun BoardScreen(
                                     email = state.account.email,
                                     onLogout = onLogout,
                                     onNavigateTo = { settingsSubScreen = it },
+                                )
+                            }
+                        }
+                        SettingsSubScreen.Downloads -> {
+                            item {
+                                DownloadSettingsScreen(
+                                    wifiOnly = state.downloadWifiOnly,
+                                    triggerMode = state.downloadTriggerMode,
+                                    preferredDownloadQuality = state.preferredDownloadQuality,
+                                    smartAutoDeleteWatched = state.smartAutoDeleteWatched,
+                                    smartDownloadNextEpisode = state.smartDownloadNextEpisode,
+                                    storageStats = state.storageStats,
+                                    onSetWifiOnly = onSetDownloadWifiOnly,
+                                    onSetTriggerMode = onSetDownloadTriggerMode,
+                                    onSetPreferredDownloadQuality = onSetPreferredDownloadQuality,
+                                    onSetSmartAutoDeleteWatched = onSetSmartAutoDeleteWatched,
+                                    onSetSmartDownloadNextEpisode = onSetSmartDownloadNextEpisode,
+                                    onClearAllDownloads = onDeleteAllDownloads,
+                                    onBack = { settingsSubScreen = SettingsSubScreen.Main },
                                 )
                             }
                         }

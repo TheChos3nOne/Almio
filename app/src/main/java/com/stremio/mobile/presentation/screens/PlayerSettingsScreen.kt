@@ -76,6 +76,7 @@ fun PlayerSettingsScreen(
 
             val playerUiStyles = listOf(
                 "global" to "Follow Global Theme",
+                "playstore" to "Play Store (Stremio Web)",
                 "classic" to "Classic",
                 "modern" to "Modern (Liquid Glass)",
             )

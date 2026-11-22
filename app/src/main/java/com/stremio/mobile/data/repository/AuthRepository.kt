@@ -166,15 +166,20 @@ class AuthRepository(
     }
 
     fun getGlobalUiStyle(): String {
-        val value = preferences.getString("global_ui_style", null)
-            ?: preferences.getString("player_controls_style", null)
+        val value = preferences.getString("global_ui_style_v2", null)
         return when (value) {
             "modern" -> "modern"
-            else -> "classic"
+            "classic" -> "classic"
+            else -> "playstore"
         }
     }
     fun setGlobalUiStyle(value: String) {
-        preferences.edit().putString("global_ui_style", if (value == "modern") "modern" else "classic").apply()
+        val resolved = when (value) {
+            "modern" -> "modern"
+            "classic" -> "classic"
+            else -> "playstore"
+        }
+        preferences.edit().putString("global_ui_style_v2", resolved).apply()
     }
 
     fun getPlayerUiStyle(): String {
@@ -183,6 +188,7 @@ class AuthRepository(
 
     fun setPlayerUiStyle(value: String) {
         val resolved = when (value) {
+            "playstore" -> "playstore"
             "classic" -> "classic"
             "modern" -> "modern"
             else -> "global"
@@ -302,10 +308,6 @@ class AuthRepository(
 
     suspend fun loginWithToken(authKey: String) {
         core.loginWithToken(authKey)
-    }
-
-    suspend fun loginWithFacebook(token: String) {
-        core.loginWithFacebook(token)
     }
 
     suspend fun login(email: String, password: String) {

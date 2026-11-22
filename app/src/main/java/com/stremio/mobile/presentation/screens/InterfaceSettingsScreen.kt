@@ -52,6 +52,7 @@ fun InterfaceSettingsScreen(
                 "zho" to "Chinese"
             )
             val uiStyles = listOf(
+                "playstore" to "Play Store (Stremio Web)",
                 "classic" to "Classic",
                 "modern" to "Modern (Liquid Glass)",
             )

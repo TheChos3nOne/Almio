@@ -96,10 +96,6 @@ class StremioCore(context: Context) {
         authenticate(AuthRequest(AuthRequest.Type.LoginWithToken(AuthRequest.LoginWithToken(token))))
     }
 
-    fun loginWithFacebook(token: String) {
-        authenticate(AuthRequest(AuthRequest.Type.Facebook(AuthRequest.Facebook(token))))
-    }
-
     fun login(email: String, password: String) {
         authenticate(
             AuthRequest(AuthRequest.Type.Login(AuthRequest.Login(email = email, password = password, facebook = false))),
@@ -407,6 +403,63 @@ class StremioCore(context: Context) {
     fun extractVideos(details: MetaDetails): List<Video> {
         val content = details.metaItem?.content
         return if (content is LoadableMetaItem.Content.Ready) content.value.videos else emptyList()
+    }
+
+    fun markVideoAsWatched(video: Video, isWatched: Boolean) {
+        val args = com.stremio.core.runtime.msg.ActionMetaDetails.Args.MarkVideoAsWatched(
+            com.stremio.core.runtime.msg.ActionMetaDetails.VideoState(
+                video = video,
+                isWatched = isWatched,
+            )
+        )
+        dispatch(Action(Action.Type.MetaDetails(com.stremio.core.runtime.msg.ActionMetaDetails(args))), Field.META_DETAILS)
+    }
+
+    fun markSeasonAsWatched(season: Int, watched: Boolean) {
+        val args = com.stremio.core.runtime.msg.ActionMetaDetails.Args.MarkSeasonAsWatched(
+            com.stremio.core.runtime.msg.ActionMetaDetails.MarkSeasonAsWatchedArgs(
+                season = season,
+                watched = watched,
+            )
+        )
+        dispatch(Action(Action.Type.MetaDetails(com.stremio.core.runtime.msg.ActionMetaDetails(args))), Field.META_DETAILS)
+    }
+
+    fun loadOfflinePlayer(
+        type: String,
+        metaId: String,
+        videoId: String,
+        localUrl: String,
+        filename: String? = null,
+    ) {
+        val stream = Stream(
+            source = Stream.Source.Url(Stream.Url(url = localUrl)),
+            name = "Offline",
+            description = filename,
+            behaviorHints = com.stremio.core.types.resource.StreamBehaviorHints(
+                notWebReady = false,
+                filename = filename,
+            ),
+            deepLinks = com.stremio.core.types.resource.StreamDeepLinks(
+                player = "",
+                externalPlayer = com.stremio.core.types.resource.StreamDeepLinks.ExternalPlayerLink(),
+            ),
+        )
+        val metaReq = ResourceRequest(
+            base = "https://v3-cinemeta.strem.io/manifest.json",
+            path = ResourcePath(resource = "meta", type = type, id = metaId),
+        )
+        val streamReq = ResourceRequest(
+            base = "https://v3-cinemeta.strem.io/manifest.json",
+            path = ResourcePath(resource = "stream", type = type, id = videoId),
+        )
+        val selected = Player.Selected(
+            stream = stream,
+            streamRequest = streamReq,
+            metaRequest = metaReq,
+            subtitlesPath = null,
+        )
+        dispatchLoad(ActionLoad.Args.Player(selected), Field.PLAYER)
     }
 
     /** Flattens every addon's ready streams into [CoreStream]s, tagging each with its origin. */

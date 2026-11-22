@@ -35,3 +35,11 @@ app/src/main/jniLibs/*/*
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Signing keys, secrets, and built APKs
+*.jks
+*.keystore
+*.apk
+app/google-services.json
+.env
+.env.*

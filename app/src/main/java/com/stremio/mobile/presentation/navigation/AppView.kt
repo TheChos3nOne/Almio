@@ -1,6 +1,7 @@
 package com.stremio.mobile.presentation.navigation
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
@@ -12,6 +13,7 @@ enum class AppView(val label: String, val icon: ImageVector) {
     Home("Home", Icons.Outlined.Home),
     Discover("Discover", Icons.Outlined.Explore),
     Library("Library", Icons.Outlined.VideoLibrary),
+    Downloads("Downloads", Icons.Outlined.DownloadForOffline),
     Settings("Settings", Icons.Outlined.Settings),
 }
 
@@ -19,6 +21,7 @@ fun AppView.toSection(): MainSection = when (this) {
     AppView.Home -> MainSection.Home
     AppView.Discover -> MainSection.Discover
     AppView.Library -> MainSection.Library
+    AppView.Downloads -> MainSection.Downloads
     AppView.Settings -> MainSection.Settings
 }
 
@@ -26,5 +29,6 @@ fun MainSection.toAppView(): AppView = when (this) {
     MainSection.Home -> AppView.Home
     MainSection.Discover -> AppView.Discover
     MainSection.Library -> AppView.Library
+    MainSection.Downloads -> AppView.Downloads
     MainSection.Settings -> AppView.Settings
 }

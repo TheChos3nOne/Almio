@@ -1,8 +1,5 @@
 package com.stremio.mobile.presentation.screens
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +26,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -38,7 +34,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -47,14 +42,9 @@ import androidx.compose.ui.semantics.contentType
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.autofill.ContentType
 import androidx.compose.ui.platform.LocalAutofillManager
-import com.facebook.FacebookCallback
-import com.facebook.FacebookException
-import com.facebook.login.LoginManager
-import com.facebook.login.LoginResult
 import com.stremio.mobile.core.theme.AccentPurple
 import com.stremio.mobile.core.theme.MutedText
 import com.stremio.mobile.core.theme.StremioBackground
-import com.stremio.mobile.auth.FacebookLoginBridge
 import com.stremio.mobile.presentation.components.StremioMark
 import com.stremio.mobile.presentation.components.ThemedButton
 import com.stremio.mobile.presentation.components.ThemedTextButton
@@ -70,8 +60,6 @@ fun AuthFlow(
     isLoading: Boolean,
     error: String?,
     onLogin: (String, String) -> Unit,
-    onFacebookLogin: (String) -> Unit,
-    onFacebookLoginError: (String) -> Unit,
     onSignup: (String, String, Boolean) -> Unit,
     onClearError: () -> Unit,
 ) {
@@ -85,9 +73,6 @@ fun AuthFlow(
                 onClearError()
                 screen = AuthScreen.Login
             },
-            onFacebookLogin = onFacebookLogin,
-            onFacebookLoginError = onFacebookLoginError,
-            onClearError = onClearError,
             onSignupClicked = {
                 onClearError()
                 screen = AuthScreen.Signup
@@ -129,37 +114,8 @@ private fun IntroScreen(
     isLoading: Boolean,
     error: String?,
     onLoginClicked: () -> Unit,
-    onFacebookLogin: (String) -> Unit,
-    onFacebookLoginError: (String) -> Unit,
-    onClearError: () -> Unit,
     onSignupClicked: () -> Unit,
 ) {
-    val context = LocalContext.current
-    DisposableEffect(onFacebookLogin, onFacebookLoginError) {
-        val callback = object : FacebookCallback<LoginResult> {
-            override fun onSuccess(result: LoginResult) {
-                val token = result.accessToken.token
-                if (token.isBlank()) {
-                    onFacebookLoginError("Facebook did not return an access token.")
-                } else {
-                    onFacebookLogin(token)
-                }
-            }
-
-            override fun onCancel() {
-                onFacebookLoginError("Facebook login was cancelled.")
-            }
-
-            override fun onError(error: FacebookException) {
-                onFacebookLoginError(error.localizedMessage ?: "Facebook login failed")
-            }
-        }
-        LoginManager.getInstance().registerCallback(FacebookLoginBridge.callbackManager, callback)
-        onDispose {
-            LoginManager.getInstance().unregisterCallback(FacebookLoginBridge.callbackManager)
-        }
-    }
-
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -188,7 +144,7 @@ private fun IntroScreen(
             ) {
                 StremioMark(modifier = Modifier.size(58.dp))
                 Text(
-                    text = "stremio",
+                    text = "Almio",
                     color = Color.White,
                     fontSize = 38.sp,
                     fontWeight = FontWeight.Normal,
@@ -210,20 +166,6 @@ private fun IntroScreen(
             )
             Spacer(modifier = Modifier.height(34.dp))
             AuthButton(text = "Sign up", enabled = !isLoading, onClick = onSignupClicked)
-            AuthButton(
-                text = if (isLoading) "Connecting..." else "Continue with Facebook",
-                containerColor = Color(0xFF126FFF),
-                enabled = !isLoading,
-                onClick = {
-                    onClearError()
-                    val activity = context.findActivity()
-                    if (activity == null) {
-                        onFacebookLoginError("Facebook login requires an active app screen.")
-                    } else {
-                        LoginManager.getInstance().logInWithReadPermissions(activity, listOf("email"))
-                    }
-                },
-            )
             if (isLoading) {
                 CircularProgressIndicator(
                     modifier = Modifier
@@ -254,12 +196,6 @@ private fun IntroScreen(
             )
         }
     }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }
 
 @Composable
