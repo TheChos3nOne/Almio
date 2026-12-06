@@ -27,23 +27,24 @@ class PlaybackManager(
         preferredSubtitleLang: String? = null,
         engine: PlayerEngine = PlayerEngine.EXO,
         settings: com.stremio.core.types.profile.Profile.Settings? = null,
+        startPaused: Boolean = false,
     ) {
         player?.release()
         val fallbackMessage = if (engine == PlayerEngine.MPV) "MPV unavailable; using ExoPlayer." else null
         player = runCatching {
             PlayerFactory.create(context, engine, settings).also {
                 it.load(uri, startPositionMs, subtitles, preferredSubtitleLang, settings)
-                it.play()
+                if (startPaused) it.pause() else it.play()
             }
         }.getOrElse { failure ->
             if (engine != PlayerEngine.MPV) throw failure
             ExoStreamPlayer(context, settings).also {
                 it.load(uri, startPositionMs, subtitles, preferredSubtitleLang, settings)
-                it.play()
+                if (startPaused) it.pause() else it.play()
                 it.reportNonFatalError(fallbackMessage)
             }
         }
-        mutableState.value = PlaybackState(activeUri = uri.toString(), title = title, isPlaying = true)
+        mutableState.value = PlaybackState(activeUri = uri.toString(), title = title, isPlaying = !startPaused)
     }
 
     fun attachView(view: android.view.View) = Unit

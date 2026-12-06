@@ -15,7 +15,12 @@ import com.stremio.mobile.data.model.*
 import com.stremio.mobile.data.repository.*
 import com.stremio.mobile.download.DownloadQueueManager
 import com.stremio.mobile.download.StorageVolumeManager
+import com.stremio.mobile.download.TorrentDownloadEngine
 import com.stremio.mobile.download.WatchProgressSyncManager
+import com.stremio.mobile.partysync.PartyMediaState
+import com.stremio.mobile.partysync.PartySyncController
+import com.stremio.mobile.partysync.PartySyncMediaSanitizer
+import com.stremio.mobile.partysync.PartyUiState
 import com.stremio.mobile.player.PlaybackState
 import com.stremio.mobile.player.ExternalSubtitle
 import com.stremio.mobile.player.LanguageCatalog
@@ -71,6 +76,7 @@ class MainViewModel(
     private val serverController: StreamingServerController,
     private val downloadQueueManager: DownloadQueueManager,
     private val watchProgressSyncManager: WatchProgressSyncManager,
+    private val partySyncController: PartySyncController,
     private val core: StremioCore,
     appContext: Context,
 ) : ViewModel() {
@@ -162,6 +168,7 @@ class MainViewModel(
 
     private val playerOpen = MutableStateFlow(false)
     val isPlayerOpen: StateFlow<Boolean> = playerOpen
+    val partySyncState: StateFlow<PartyUiState> = partySyncController.uiState
 
     private var streamsJob: Job? = null
     private var playJob: Job? = null
@@ -347,6 +354,16 @@ class MainViewModel(
             while (true) {
                 delay(60_000L)
                 stopServerIfIdle()
+            }
+        }
+        viewModelScope.launch {
+            playerOpen.collect { open ->
+                partySyncController.setPlayerOpen(open)
+            }
+        }
+        viewModelScope.launch {
+            partySyncController.guestMediaLoadRequests.collect { media ->
+                handlePartyGuestMediaRequest(media)
             }
         }
     }
@@ -1547,6 +1564,31 @@ class MainViewModel(
             playerOpen.value = true
             observeAddonSubtitlesForPlayback()
             startHealthWatch(option)
+            if (partySyncController.isHostInRoom()) {
+                val currentStreams = streams.value
+                val metaId = currentStreams.forItem?.id
+                val contentType = currentStreams.forItem?.type ?: "movie"
+                val videoId = currentStreams.selectedVideoId
+                    ?: currentStreams.forItem?.continueWatchingVideoId
+                    ?: metaId
+                val sanitized = PartySyncMediaSanitizer.fromStreamOption(
+                    option = option,
+                    contentType = contentType,
+                    metaId = metaId,
+                    videoId = videoId,
+                    displayTitle = playbackDisplayTitle() ?: option.name,
+                    addonBaseUrl = option.core.streamRequest.base,
+                )
+                if (sanitized != null) {
+                    val runtime = playbackRepository.getPlayer()?.runtimeState?.value
+                    partySyncController.onHostMediaLoaded(
+                        media = sanitized,
+                        isPlaying = runtime?.isPlaying != false,
+                        positionMs = runtime?.positionMs ?: 0L,
+                        speed = runtime?.speed ?: 1.0f,
+                    )
+                }
+            }
         }
     }
 
@@ -2403,6 +2445,17 @@ class MainViewModel(
             streams.value = streams.value.copy(isResolving = false, isOpen = false)
             selectedDetails.value = null
             playerOpen.value = true
+            if (partySyncController.isHostInRoom()) {
+                PartySyncMediaSanitizer.fromDownloadItem(item)?.let { sanitized ->
+                    val runtime = playbackRepository.getPlayer()?.runtimeState?.value
+                    partySyncController.onHostMediaLoaded(
+                        media = sanitized,
+                        isPlaying = runtime?.isPlaying != false,
+                        positionMs = runtime?.positionMs ?: 0L,
+                        speed = runtime?.speed ?: 1.0f,
+                    )
+                }
+            }
         }
     }
 
@@ -3179,4 +3232,161 @@ class MainViewModel(
     fun setSmartAutoDeleteWatched(enabled: Boolean) = downloadQueueManager.setSmartAutoDeleteWatched(enabled)
 
     fun setSmartDownloadNextEpisode(enabled: Boolean) = downloadQueueManager.setSmartDownloadNextEpisode(enabled)
+
+    // -------------------------------------------------------------------------
+    // PartySync Watch Together
+    // -------------------------------------------------------------------------
+
+    fun openPartySheet() = partySyncController.openSheet()
+
+    fun closePartySheet() = partySyncController.closeSheet()
+
+    fun createPartyRoom(name: String) = partySyncController.createRoom(name)
+
+    fun joinPartyRoom(code: String, name: String) = partySyncController.joinRoom(code, name)
+
+    fun leavePartyRoom() = partySyncController.leaveRoom()
+
+    fun sendPartyChat(text: String) = partySyncController.sendChat(text)
+
+    fun setPartyHostOnlyControl(enabled: Boolean) = partySyncController.setHostOnlyControl(enabled)
+
+    fun forcePartySync() = partySyncController.forceSyncFromHost()
+
+    fun syncPartyToHost() = partySyncController.syncToHostNow()
+
+    fun updatePartyDisplayName(name: String) = partySyncController.updateDisplayName(name)
+
+    fun updatePartyServerUrl(url: String) = partySyncController.updateServerUrl(url)
+
+    fun resetPartyServerUrl() = partySyncController.resetServerUrl()
+
+    fun onPlayerUserPlayPause(willPause: Boolean, positionMs: Long, speed: Float): Boolean =
+        partySyncController.onUserPlayPause(willPause, positionMs, speed)
+
+    fun onPlayerUserSeek(targetPositionMs: Long, speed: Float): Boolean =
+        partySyncController.onUserSeek(targetPositionMs, speed)
+
+    fun onPlayerUserSpeed(nextSpeed: Float, positionMs: Long): Boolean =
+        partySyncController.onUserSpeedChange(nextSpeed, positionMs)
+
+    private fun handlePartyGuestMediaRequest(media: PartyMediaState) {
+        playJob?.cancel()
+        subtitleObserverJob?.cancel()
+        noSeedsPollJob?.cancel()
+        playJob = viewModelScope.launch {
+            val currentRoom = partySyncState.value.room ?: return@launch
+            val startPaused = currentRoom.playback.status != "playing"
+            val startPosMs = PartySyncMediaSanitizer.estimateTargetPositionMs(
+                playback = currentRoom.playback,
+                serverNowMs = System.currentTimeMillis() + partySyncState.value.clockOffsetMs,
+            )
+            val engine = PlayerEngine.fromProfileValue(profileSettings.value?.playerType)
+
+            // 1. Prefer matching local offline download (by infoHash/fileIdx, else videoId)
+            val matchingDownload = withContext(Dispatchers.IO) {
+                val allDownloads = downloadQueueManager.database.getAllDownloadItems()
+                    .filter { it.isPlayableOffline }
+                allDownloads.firstOrNull { item ->
+                    !media.streamHash.isNullOrBlank() &&
+                        item.infoHash.equals(media.streamHash, ignoreCase = true) &&
+                        (media.fileIdx == null || item.fileIndex == null || item.fileIndex == media.fileIdx)
+                } ?: allDownloads.firstOrNull { item ->
+                    !media.videoId.isNullOrBlank() && item.videoId == media.videoId
+                }
+            }
+
+            if (matchingDownload != null) {
+                val subtitles = withContext(Dispatchers.IO) {
+                    downloadQueueManager.database.getSubtitlesForVideo(matchingDownload.videoId)
+                }
+                val loaded = playbackRepository.loadOfflineDownload(
+                    item = matchingDownload,
+                    offlineSubtitles = subtitles,
+                    engine = engine,
+                    startPaused = startPaused,
+                    overrideStartPositionMs = startPosMs,
+                )
+                if (loaded) {
+                    activeOfflineDownload = matchingDownload
+                    lastPlayedOption = null
+                    streams.value = streams.value.copy(isResolving = false, isOpen = false)
+                    selectedDetails.value = null
+                    partySyncController.setActiveSyncModeLabel("Synced (Offline File)")
+                    playerOpen.value = true
+                    return@launch
+                }
+            }
+
+            // 2. Public BitTorrent P2P stream (safe even when host uses Debrid)
+            if (!media.streamHash.isNullOrBlank()) {
+                runCatching { startServerInternal() }
+                val baseUrl = (serverController.state.value as? StreamingServerState.Ready)?.baseUrl?.trimEnd('/')
+                if (!baseUrl.isNullOrBlank()) {
+                    val fileIdx = media.fileIdx ?: StremioCore.STREAMING_SERVER_AUTO_FILE_INDEX
+                    val torrentUrl = TorrentDownloadEngine.buildSelectiveTorrentDownloadUrl(
+                        baseUrl = baseUrl,
+                        infoHash = media.streamHash,
+                        fileIndex = fileIdx,
+                        trackers = emptyList(),
+                        fileMustInclude = emptyList(),
+                    )
+                    val loaded = playbackRepository.loadDirectUri(
+                        uri = Uri.parse(torrentUrl),
+                        title = media.title,
+                        startPositionMs = startPosMs,
+                        engine = engine,
+                        startPaused = startPaused,
+                    )
+                    if (loaded) {
+                        activeOfflineDownload = null
+                        lastPlayedOption = null
+                        streams.value = streams.value.copy(isResolving = false, isOpen = false)
+                        selectedDetails.value = null
+                        partySyncController.setActiveSyncModeLabel(
+                            if (media.isDebridSanitized) "Synced (P2P Match)" else "Synced (Stream)",
+                        )
+                        playerOpen.value = true
+                        return@launch
+                    }
+                }
+            }
+
+            // 3. Direct non-Debrid public HTTP URL
+            if (!media.streamUrl.isNullOrBlank()) {
+                val loaded = playbackRepository.loadDirectUri(
+                    uri = Uri.parse(media.streamUrl),
+                    title = media.title,
+                    startPositionMs = startPosMs,
+                    engine = engine,
+                    startPaused = startPaused,
+                )
+                if (loaded) {
+                    activeOfflineDownload = null
+                    lastPlayedOption = null
+                    streams.value = streams.value.copy(isResolving = false, isOpen = false)
+                    selectedDetails.value = null
+                    partySyncController.setActiveSyncModeLabel("Synced (Direct)")
+                    playerOpen.value = true
+                    return@launch
+                }
+            }
+
+            // 4. Fallback for Debrid/private links with no infoHash: open title details so guest picks a stream
+            if (!media.metaId.isNullOrBlank()) {
+                partySyncController.closeSheet()
+                openDetails(
+                    CatalogItem(
+                        id = media.metaId,
+                        type = media.contentType ?: "movie",
+                        name = media.title,
+                        poster = null,
+                        background = null,
+                        releaseInfo = null,
+                        imdbRating = null,
+                    ),
+                )
+            }
+        }
+    }
 }

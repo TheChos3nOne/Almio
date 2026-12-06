@@ -36,6 +36,7 @@ class MainActivity : ComponentActivity() {
                     serverController = app.container.serverController,
                     downloadQueueManager = app.container.downloadQueueManager,
                     watchProgressSyncManager = app.container.watchProgressSyncManager,
+                    partySyncController = app.container.partySyncController,
                     core = app.container.core,
                     appContext = app.applicationContext,
                 ) as T

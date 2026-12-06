@@ -127,6 +127,13 @@ fun PlayerScreen(
     glassHapticsEnabled: Boolean = true,
     hapticsIntensity: String = "Medium",
     liquidGlassTuning: LiquidGlassTuning = LiquidGlassTuning(),
+    partyRoomCode: String? = null,
+    partyUnreadCount: Int = 0,
+    partyBannerText: String? = null,
+    onOpenParty: () -> Unit = {},
+    onUserPlayPause: (willPause: Boolean, positionMs: Long, speed: Float) -> Boolean = { _, _, _ -> true },
+    onUserSeek: (positionMs: Long, speed: Float) -> Boolean = { _, _ -> true },
+    onUserSpeed: (speed: Float, positionMs: Long) -> Boolean = { _, _ -> true },
     modifier: Modifier = Modifier,
 ) {
     BackHandler(onBack = onBack)
@@ -253,6 +260,10 @@ fun PlayerScreen(
 
     // Seek helper
     fun seekTo(pos: Long) {
+        if (!onUserSeek(pos, currentSpeed)) {
+            resetActivityTimer()
+            return
+        }
         positionMs = pos
         player?.seekTo(pos)
         onSeekReported(pos, durationMs)
@@ -262,6 +273,7 @@ fun PlayerScreen(
     // Same as seekTo, but for gesture-driven seeks (double-tap, swipe) that must not bring up
     // the persistent controls overlay — only their own transient indicator should show.
     fun seekToSilently(pos: Long) {
+        if (!onUserSeek(pos, currentSpeed)) return
         positionMs = pos
         player?.seekTo(pos)
         onSeekReported(pos, durationMs)
@@ -537,13 +549,17 @@ fun PlayerScreen(
         canSelectAudio = runtimeState.audioTracks.isNotEmpty(),
         isMuted = isMuted,
         volumeFraction = volumeFraction,
+        partyRoomCode = partyRoomCode,
+        partyUnreadCount = partyUnreadCount,
     )
     val controlsActions = PlayerControlsActions(
         onBack = onBack,
         onPlayPause = {
             val willPause = isPlaying
-            if (willPause) player?.pause() else player?.play()
-            onPausedChanged(willPause)
+            if (onUserPlayPause(willPause, positionMs, currentSpeed)) {
+                if (willPause) player?.pause() else player?.play()
+                onPausedChanged(willPause)
+            }
             resetActivityTimer()
         },
         onSeekTo = { seekTo(it) },
@@ -564,8 +580,10 @@ fun PlayerScreen(
                 .indexOfFirst { abs(it - currentSpeed) < 0.01f }
                 .let { if (it >= 0) it else speedOptions.indexOf(1.0f) }
             val nextSpeed = speedOptions[(currentIndex + 1) % speedOptions.size]
-            currentSpeed = nextSpeed
-            player?.setPlaybackSpeed(nextSpeed)
+            if (onUserSpeed(nextSpeed, positionMs)) {
+                currentSpeed = nextSpeed
+                player?.setPlaybackSpeed(nextSpeed)
+            }
             resetActivityTimer()
         },
         onCycleAspect = {
@@ -599,6 +617,10 @@ fun PlayerScreen(
         onToggleStats = {
             showStatsPanel = !showStatsPanel
             resetActivityTimer()
+        },
+        onOpenParty = {
+            showControls = false
+            onOpenParty()
         },
     )
 
@@ -895,6 +917,28 @@ fun PlayerScreen(
                 NoSeedsBanner(
                     reason = noSeedsReason ?: "No seeds found for this stream.",
                     onPlayNextBestStream = onPlayNextBestStream,
+                )
+            }
+        }
+
+        // PartySync non-intrusive toast banner (buffering, chat, host lock alerts)
+        if (!partyBannerText.isNullOrBlank()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 24.dp, start = 24.dp, end = 24.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xD9161526))
+                    .border(1.dp, AccentPurple.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            ) {
+                Text(
+                    text = partyBannerText,
+                    color = Color.White,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }

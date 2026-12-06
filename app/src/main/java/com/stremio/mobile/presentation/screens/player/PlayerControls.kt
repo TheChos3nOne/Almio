@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.AspectRatio
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.FastForward
 import androidx.compose.material.icons.outlined.FastRewind
+import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.Speed
@@ -77,6 +78,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.stremio.mobile.core.theme.AccentGreen
 import com.stremio.mobile.core.theme.AccentPurple
 import com.stremio.mobile.core.theme.MutedText
 import com.stremio.mobile.player.PlayerResizeMode
@@ -102,6 +104,8 @@ data class PlayerControlsState(
     val canSelectAudio: Boolean,
     val isMuted: Boolean,
     val volumeFraction: Float,
+    val partyRoomCode: String? = null,
+    val partyUnreadCount: Int = 0,
 )
 
 class PlayerControlsActions(
@@ -116,6 +120,7 @@ class PlayerControlsActions(
     val onShowSubtitles: () -> Unit,
     val onShowAudio: () -> Unit,
     val onToggleStats: () -> Unit,
+    val onOpenParty: () -> Unit = {},
 )
 
 @Composable
@@ -181,6 +186,14 @@ fun ClassicPlayerControls(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
+                )
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                PlayerPartyButton(
+                    roomCode = state.partyRoomCode,
+                    unreadCount = state.partyUnreadCount,
+                    onClick = actions.onOpenParty,
                 )
             }
 
@@ -577,6 +590,12 @@ private fun ModernTopPill(
                     .padding(horizontal = 8.dp),
             )
 
+            PlayerPartyButton(
+                roomCode = state.partyRoomCode,
+                unreadCount = state.partyUnreadCount,
+                onClick = actions.onOpenParty,
+            )
+
             Box {
                 IconButton(onClick = { moreExpanded = true }, modifier = Modifier.size(40.dp)) {
                     Icon(
@@ -663,6 +682,59 @@ private fun ModernTopPill(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun PlayerPartyButton(
+    roomCode: String?,
+    unreadCount: Int,
+    onClick: () -> Unit,
+) {
+    val active = !roomCode.isNullOrBlank()
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (active) AccentPurple.copy(alpha = 0.38f) else Color(0x33000000))
+            .border(
+                width = 1.dp,
+                color = if (active) AccentPurple.copy(alpha = 0.75f) else Color(0x33FFFFFF),
+                shape = RoundedCornerShape(999.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (active) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(AccentGreen),
+            )
+        }
+        Icon(
+            imageVector = Icons.Outlined.Groups,
+            contentDescription = "PartySync",
+            tint = Color.White,
+            modifier = Modifier.size(16.dp),
+        )
+        Text(
+            text = if (active) roomCode else "Party",
+            color = Color.White,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+        if (unreadCount > 0) {
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(AccentPurple),
+            )
         }
     }
 }

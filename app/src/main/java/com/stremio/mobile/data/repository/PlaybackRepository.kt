@@ -36,6 +36,8 @@ class PlaybackRepository(
         item: DownloadItemEntity,
         offlineSubtitles: List<OfflineSubtitleEntity>,
         engine: PlayerEngine = PlayerEngine.EXO,
+        startPaused: Boolean = false,
+        overrideStartPositionMs: Long? = null,
     ): Boolean {
         val videoFile = File(item.localVideoPath)
         if (!videoFile.exists() || videoFile.length() < 512 * 1024L) return false
@@ -58,7 +60,7 @@ class PlaybackRepository(
             val state = core.getPlayer().libraryItem?.state
             if (state != null && state.videoId == item.videoId) state.timeOffset else 0L
         }.getOrDefault(0L)
-        val startPositionMs = maxOf(item.playbackPositionMs, onlineResume)
+        val startPositionMs = overrideStartPositionMs ?: maxOf(item.playbackPositionMs, onlineResume)
 
         playbackManager.load(
             uri = localUri,
@@ -68,6 +70,29 @@ class PlaybackRepository(
             preferredSubtitleLang = preferredLang,
             engine = engine,
             settings = settings,
+            startPaused = startPaused,
+        )
+        return true
+    }
+
+    fun loadDirectUri(
+        uri: Uri,
+        title: String,
+        startPositionMs: Long = 0L,
+        engine: PlayerEngine = PlayerEngine.EXO,
+        startPaused: Boolean = false,
+    ): Boolean {
+        val preferredLang = runCatching { core.getSubtitleSettings().language }.getOrNull()
+        val settings = runCatching { core.getCtx().profile.settings }.getOrNull()
+        playbackManager.load(
+            uri = uri,
+            title = title,
+            startPositionMs = startPositionMs,
+            subtitles = emptyList(),
+            preferredSubtitleLang = preferredLang,
+            engine = engine,
+            settings = settings,
+            startPaused = startPaused,
         )
         return true
     }

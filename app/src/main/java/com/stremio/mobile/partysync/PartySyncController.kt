@@ -1,0 +1,573 @@
+package com.stremio.mobile.partysync
+
+import android.content.Context
+import com.stremio.mobile.player.PlaybackManager
+import com.stremio.mobile.player.PlayerRuntimeState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+
+class PartySyncController(
+    context: Context,
+    private val playbackManager: PlaybackManager,
+) {
+    private val client = PartySyncClient(context.applicationContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _uiState = MutableStateFlow(
+        PartyUiState(
+            serverUrl = client.serverUrl,
+            displayName = client.displayName,
+        ),
+    )
+    val uiState: StateFlow<PartyUiState> = _uiState.asStateFlow()
+
+    private val _guestMediaLoadRequests = MutableSharedFlow<PartyMediaState>(extraBufferCapacity = 8)
+    val guestMediaLoadRequests: SharedFlow<PartyMediaState> = _guestMediaLoadRequests.asSharedFlow()
+
+    private var isPlayerOpen = false
+    private var playerObserverJob: Job? = null
+    private var heartbeatJob: Job? = null
+    private var postLoadAlignJob: Job? = null
+    private var bannerDismissJob: Job? = null
+    private var bufferDebounceJob: Job? = null
+
+    private var suppressOutgoingUntilMs = 0L
+    private var guestStartupGuardUntilMs = 0L
+    private var lastAppliedSeq: Long? = null
+    private var lastSentBufferState: Boolean? = null
+    private var lastGuestAutoLoadKey: String? = null
+    private var lastHostBroadcastKey: String? = null
+    private var initialPlayAdoptedKey: String? = null
+    private var wasPlayingSnapshot = false
+    private var pausedPositionMs = 0L
+    private var activeNudgeRate: Float? = null
+
+    init {
+        scope.launch {
+            client.events.collect { event ->
+                when (event) {
+                    is PartyClientEvent.ConnectionChanged -> {
+                        _uiState.update {
+                            it.copy(
+                                connected = event.connected,
+                                connecting = event.connecting,
+                            )
+                        }
+                    }
+
+                    is PartyClientEvent.ClockSync -> {
+                        _uiState.update {
+                            it.copy(
+                                rttMs = event.rttMs,
+                                clockOffsetMs = event.clockOffsetMs,
+                            )
+                        }
+                    }
+
+                    is PartyClientEvent.ErrorMessage -> {
+                        _uiState.update { it.copy(error = event.message) }
+                        showBanner(event.message, 3500L)
+                    }
+
+                    is PartyClientEvent.ChatReceived -> {
+                        val isUnread = !_uiState.value.isSheetOpen && event.message.senderId != client.clientId
+                        _uiState.update { state ->
+                            state.copy(
+                                chatMessages = (state.chatMessages + event.message).takeLast(100),
+                                unreadChatCount = if (isUnread) state.unreadChatCount + 1 else state.unreadChatCount,
+                            )
+                        }
+                        if (isUnread) {
+                            showBanner("${event.message.senderName}: ${event.message.text}", 3200L)
+                        }
+                    }
+
+                    is PartyClientEvent.RoomChanged -> {
+                        onRoomChanged(event)
+                    }
+
+                    is PartyClientEvent.SyncTick -> {
+                        val currentRoom = client.room
+                        if (currentRoom != null) {
+                            _uiState.update { it.copy(room = currentRoom) }
+                            if (isPlayerOpen && !currentRoom.isHost) {
+                                applyRemotePlayback(event.playback, isHardSync = false)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun isInRoom(): Boolean = _uiState.value.inRoom
+
+    fun isHostInRoom(): Boolean = _uiState.value.isHost
+
+    fun canControlPlayback(): Boolean = !_uiState.value.isGuestLocked
+
+    fun openSheet() {
+        _uiState.update { it.copy(isSheetOpen = true, unreadChatCount = 0) }
+    }
+
+    fun closeSheet() {
+        _uiState.update { it.copy(isSheetOpen = false) }
+    }
+
+    fun updateDisplayName(name: String) {
+        val updated = client.updateDisplayName(name)
+        _uiState.update { it.copy(displayName = updated) }
+    }
+
+    fun updateServerUrl(url: String) {
+        val updated = client.updateServerUrl(url)
+        _uiState.update { it.copy(serverUrl = updated, error = null) }
+    }
+
+    fun resetServerUrl() {
+        val reset = client.resetServerUrl()
+        _uiState.update { it.copy(serverUrl = reset, error = null) }
+    }
+
+    fun createRoom(name: String? = null) {
+        scope.launch {
+            _uiState.update { it.copy(error = null, connecting = true) }
+            runCatching { client.createRoom(name) }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not connect to PartySync server"
+                    _uiState.update { it.copy(connecting = false, error = msg) }
+                }
+        }
+    }
+
+    fun joinRoom(code: String, name: String? = null) {
+        scope.launch {
+            _uiState.update { it.copy(error = null, connecting = true) }
+            runCatching { client.joinRoom(code, name) }
+                .onFailure { err ->
+                    val msg = err.message ?: "Could not join room"
+                    _uiState.update { it.copy(connecting = false, error = msg) }
+                }
+        }
+    }
+
+    fun leaveRoom() {
+        client.leaveRoom()
+        resetRoomSessionState()
+    }
+
+    fun sendChat(text: String) {
+        client.sendChat(text)
+    }
+
+    fun setHostOnlyControl(enabled: Boolean) {
+        if (!isHostInRoom()) return
+        client.setHostOnlyControl(enabled)
+    }
+
+    fun forceSyncFromHost() {
+        val room = client.room ?: return
+        if (!room.isHost) return
+        val runtime = playbackManager.getPlayer()?.runtimeState?.value
+        val pos = runtime?.positionMs ?: pausedPositionMs
+        val status = if (runtime?.isPlaying == true) "playing" else "paused"
+        val rate = runtime?.speed ?: 1.0f
+        client.forceSync(pos, status, rate)
+        showBanner("Synced everyone to your timestamp", 2200L)
+    }
+
+    fun syncToHostNow() {
+        val room = client.room ?: return
+        if (room.isHost) return
+        val media = room.media
+        if (media != null && (!isPlayerOpen || media.identityKey() != lastGuestAutoLoadKey)) {
+            lastGuestAutoLoadKey = media.identityKey()
+            _guestMediaLoadRequests.tryEmit(media)
+            return
+        }
+        applyRemotePlayback(room.playback, isHardSync = true)
+        showBanner("Synced to host", 2000L)
+    }
+
+    fun setActiveSyncModeLabel(label: String?) {
+        _uiState.update { it.copy(activeSyncModeLabel = label) }
+    }
+
+    fun setPlayerOpen(open: Boolean) {
+        if (isPlayerOpen == open && (if (open) playerObserverJob?.isActive == true else true)) {
+            return
+        }
+        isPlayerOpen = open
+        playerObserverJob?.cancel()
+        playerObserverJob = null
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        postLoadAlignJob?.cancel()
+        postLoadAlignJob = null
+        bufferDebounceJob?.cancel()
+        bufferDebounceJob = null
+        lastAppliedSeq = null
+        lastSentBufferState = null
+        initialPlayAdoptedKey = null
+        activeNudgeRate = null
+
+        if (!open) {
+            if (isInRoom() && client.room != null) {
+                client.sendBufferState(false, null)
+            }
+            _uiState.update { it.copy(activeSyncModeLabel = null) }
+            return
+        }
+
+        val player = playbackManager.getPlayer() ?: return
+        val initialRuntime = player.runtimeState.value
+        wasPlayingSnapshot = initialRuntime.isPlaying
+        pausedPositionMs = initialRuntime.positionMs
+
+        playerObserverJob = scope.launch {
+            player.runtimeState.collectLatest { runtime ->
+                onPlayerRuntimeTick(runtime)
+            }
+        }
+
+        heartbeatJob = scope.launch {
+            while (isPlayerOpen) {
+                delay(HEARTBEAT_INTERVAL_MS)
+                val room = client.room ?: continue
+                if (!room.isHost || room.playback.status != "playing") continue
+                val runtime = playbackManager.getPlayer()?.runtimeState?.value ?: continue
+                if (runtime.isPlaying) {
+                    client.sendPlaybackEvent("heartbeat", runtime.positionMs, runtime.speed)
+                }
+            }
+        }
+
+        client.room?.let { activeRoom ->
+            onRoomStateForPlayer(activeRoom, isInitial = true)
+        }
+    }
+
+    fun onHostMediaLoaded(
+        media: PartyMediaState,
+        isPlaying: Boolean,
+        positionMs: Long,
+        speed: Float,
+    ) {
+        val room = client.room ?: return
+        if (!room.isHost) return
+        val key = "${room.code}:${media.identityKey()}"
+        if (lastHostBroadcastKey == key) return
+        lastHostBroadcastKey = key
+        initialPlayAdoptedKey = null
+        client.sendMediaChange(
+            media = media,
+            initialStatus = if (isPlaying) "playing" else "paused",
+            initialPositionMs = positionMs,
+            initialPlaybackRate = speed,
+        )
+    }
+
+    fun onUserPlayPause(willPause: Boolean, positionMs: Long, speed: Float): Boolean {
+        if (!isInRoom()) return true
+        if (!canControlPlayback()) {
+            showBanner("Host-only playback control is enabled", 2400L)
+            return false
+        }
+        val livePos = if (willPause) {
+            playbackManager.getPlayer()?.runtimeState?.value?.positionMs ?: positionMs
+        } else {
+            positionMs
+        }
+        if (willPause) {
+            pausedPositionMs = livePos
+        }
+        suppressOutgoingUntilMs = System.currentTimeMillis() + SUPPRESS_OUTGOING_MS
+        client.sendPlaybackEvent(
+            action = if (willPause) "pause" else "play",
+            positionMs = livePos,
+            playbackRate = speed,
+        )
+        return true
+    }
+
+    fun onUserSeek(targetPosMs: Long, speed: Float): Boolean {
+        if (!isInRoom()) return true
+        if (!canControlPlayback()) {
+            showBanner("Host-only playback control is enabled", 2400L)
+            return false
+        }
+        pausedPositionMs = targetPosMs.coerceAtLeast(0L)
+        suppressOutgoingUntilMs = System.currentTimeMillis() + HARD_SEEK_SUPPRESS_MS
+        client.sendPlaybackEvent(
+            action = "seek",
+            positionMs = pausedPositionMs,
+            playbackRate = speed,
+        )
+        return true
+    }
+
+    fun onUserSpeedChange(nextSpeed: Float, positionMs: Long): Boolean {
+        if (!isInRoom()) return true
+        if (!canControlPlayback()) {
+            showBanner("Host-only playback control is enabled", 2400L)
+            return false
+        }
+        activeNudgeRate = null
+        suppressOutgoingUntilMs = System.currentTimeMillis() + SUPPRESS_OUTGOING_MS
+        client.sendPlaybackEvent(
+            action = "rate",
+            positionMs = positionMs,
+            playbackRate = nextSpeed,
+        )
+        return true
+    }
+
+    private fun onRoomChanged(event: PartyClientEvent.RoomChanged) {
+        val nextRoom = event.room
+        _uiState.update { state ->
+            if (nextRoom == null) {
+                state.copy(
+                    room = null,
+                    error = null,
+                    chatMessages = emptyList(),
+                    unreadChatCount = 0,
+                    activeSyncModeLabel = null,
+                )
+            } else {
+                state.copy(
+                    room = nextRoom,
+                    error = null,
+                )
+            }
+        }
+
+        if (nextRoom == null) {
+            resetRoomSessionState()
+            return
+        }
+
+        val kind = event.noticeKind
+        val noticeText = event.noticeText
+        if (!noticeText.isNullOrBlank() && event.noticeActorId != nextRoom.selfId) {
+            if (kind in NOTICE_BANNER_KINDS) {
+                showBanner(noticeText, 2600L)
+            }
+        }
+
+        val media = nextRoom.media
+        if (!nextRoom.isHost && media != null) {
+            val mediaKey = media.identityKey()
+            if (mediaKey.isNotEmpty() && lastGuestAutoLoadKey != mediaKey) {
+                lastGuestAutoLoadKey = mediaKey
+                _guestMediaLoadRequests.tryEmit(media)
+            }
+        }
+
+        if (isPlayerOpen) {
+            onRoomStateForPlayer(nextRoom, isInitial = lastAppliedSeq == null)
+        }
+    }
+
+    private fun onRoomStateForPlayer(room: PartyRoomState, isInitial: Boolean) {
+        if (lastAppliedSeq == room.seq) return
+        lastAppliedSeq = room.seq
+
+        val kind = room.lastEventKind
+        if (kind == "options") return
+        if (kind == "room_created" && room.isHost) return
+        if (room.lastActorId != null &&
+            room.lastActorId == room.selfId &&
+            kind != "force_sync" &&
+            kind != "buffer_ready"
+        ) {
+            return
+        }
+
+        if (isInitial && !room.isHost) {
+            guestStartupGuardUntilMs = System.currentTimeMillis() + GUEST_STARTUP_GRACE_MS
+            suppressOutgoingUntilMs = maxOf(suppressOutgoingUntilMs, guestStartupGuardUntilMs)
+            applyRemotePlayback(room.playback, isHardSync = true)
+            postLoadAlignJob?.cancel()
+            postLoadAlignJob = scope.launch {
+                delay(1500L)
+                client.room?.takeIf { !it.isHost }?.let { refreshed ->
+                    applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                }
+                delay(2000L)
+                client.room?.takeIf { !it.isHost }?.let { refreshed ->
+                    applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                }
+            }
+            return
+        }
+
+        applyRemotePlayback(room.playback, isHardSync = isInitial || kind == "force_sync")
+    }
+
+    private fun onPlayerRuntimeTick(runtime: PlayerRuntimeState) {
+        val room = client.room ?: return
+        val now = System.currentTimeMillis()
+
+        if (wasPlayingSnapshot && !runtime.isPlaying) {
+            pausedPositionMs = runtime.positionMs
+        } else if (runtime.isPlaying) {
+            pausedPositionMs = runtime.positionMs
+        }
+        wasPlayingSnapshot = runtime.isPlaying
+
+        if (room.isHost &&
+            runtime.isPlaying &&
+            room.playback.status == "paused" &&
+            room.media != null
+        ) {
+            val adoptKey = "${room.code}:${room.media.identityKey()}"
+            if (initialPlayAdoptedKey != adoptKey) {
+                initialPlayAdoptedKey = adoptKey
+                suppressOutgoingUntilMs = now + SUPPRESS_OUTGOING_MS
+                client.sendPlaybackEvent("play", runtime.positionMs, runtime.speed)
+            }
+        }
+
+        val bufferingAllowed = now > guestStartupGuardUntilMs && now > suppressOutgoingUntilMs && room.peers.size >= 2
+        if (bufferingAllowed && runtime.isPlaying) {
+            if (runtime.isBuffering && lastSentBufferState != true) {
+                if (bufferDebounceJob?.isActive != true) {
+                    bufferDebounceJob = scope.launch {
+                        delay(BUFFER_TRUE_DEBOUNCE_MS)
+                        val latest = playbackManager.getPlayer()?.runtimeState?.value
+                        if (isPlayerOpen && latest?.isBuffering == true && lastSentBufferState != true) {
+                            lastSentBufferState = true
+                            client.sendBufferState(true, latest.positionMs)
+                        }
+                    }
+                }
+            } else if (!runtime.isBuffering) {
+                bufferDebounceJob?.cancel()
+                if (lastSentBufferState == true) {
+                    lastSentBufferState = false
+                    client.sendBufferState(false, runtime.positionMs)
+                }
+            }
+        } else if (!runtime.isBuffering && lastSentBufferState == true) {
+            bufferDebounceJob?.cancel()
+            lastSentBufferState = false
+            client.sendBufferState(false, runtime.positionMs)
+        }
+
+        if (_uiState.value.isGuestLocked && now > suppressOutgoingUntilMs) {
+            val shouldPlay = room.playback.status == "playing"
+            if (runtime.isPlaying != shouldPlay) {
+                applyRemotePlayback(room.playback, isHardSync = false)
+            }
+        }
+    }
+
+    private fun applyRemotePlayback(playback: PartyPlaybackState, isHardSync: Boolean) {
+        val player = playbackManager.getPlayer() ?: return
+        val runtime = player.runtimeState.value
+        val baseRate = playback.playbackRate.coerceIn(0.25f, 4.0f)
+        val shouldPlay = playback.status == "playing"
+        val targetPosMs = PartySyncMediaSanitizer.estimateTargetPositionMs(
+            playback = playback,
+            serverNowMs = client.estimateServerNowMs(),
+        )
+        val diffMs = targetPosMs - runtime.positionMs
+        val absDiffMs = abs(diffMs)
+
+        suppressOutgoingUntilMs = System.currentTimeMillis() + if (isHardSync) HARD_SEEK_SUPPRESS_MS else SUPPRESS_OUTGOING_MS
+
+        if (shouldPlay) {
+            val hardThreshold = if (isHardSync) 250L else HARD_SEEK_DRIFT_MS
+            if (absDiffMs > hardThreshold) {
+                player.seekTo(targetPosMs)
+                if (abs(runtime.speed - baseRate) > 0.01f || activeNudgeRate != null) {
+                    activeNudgeRate = null
+                    player.setPlaybackSpeed(baseRate)
+                }
+            } else if (absDiffMs > SOFT_RATE_DRIFT_MS) {
+                val nudge = (baseRate + if (diffMs > 0) 0.05f else -0.05f).coerceIn(0.5f, 4.0f)
+                if (abs(runtime.speed - nudge) > 0.01f) {
+                    activeNudgeRate = nudge
+                    player.setPlaybackSpeed(nudge)
+                }
+            } else if (activeNudgeRate != null || abs(runtime.speed - baseRate) > 0.01f) {
+                activeNudgeRate = null
+                player.setPlaybackSpeed(baseRate)
+            }
+
+            if (!runtime.isPlaying) {
+                playbackManager.play()
+            }
+        } else {
+            if (runtime.isPlaying) {
+                playbackManager.pause()
+            }
+            pausedPositionMs = playback.positionMs
+            val pauseThreshold = if (isHardSync) 100L else PAUSE_ALIGN_DIFF_MS
+            if (abs(playback.positionMs - runtime.positionMs) > pauseThreshold) {
+                player.seekTo(playback.positionMs)
+            }
+            if (activeNudgeRate != null || abs(runtime.speed - baseRate) > 0.01f) {
+                activeNudgeRate = null
+                player.setPlaybackSpeed(baseRate)
+            }
+        }
+    }
+
+    private fun resetRoomSessionState() {
+        postLoadAlignJob?.cancel()
+        postLoadAlignJob = null
+        bufferDebounceJob?.cancel()
+        bufferDebounceJob = null
+        lastAppliedSeq = null
+        lastSentBufferState = null
+        lastGuestAutoLoadKey = null
+        lastHostBroadcastKey = null
+        initialPlayAdoptedKey = null
+        activeNudgeRate = null
+    }
+
+    private fun showBanner(text: String, timeoutMs: Long) {
+        bannerDismissJob?.cancel()
+        _uiState.update { it.copy(bannerNotice = text) }
+        bannerDismissJob = scope.launch {
+            delay(timeoutMs)
+            _uiState.update { if (it.bannerNotice == text) it.copy(bannerNotice = null) else it }
+        }
+    }
+
+    companion object {
+        private const val HEARTBEAT_INTERVAL_MS = 1500L
+        private const val SUPPRESS_OUTGOING_MS = 1400L
+        private const val HARD_SEEK_SUPPRESS_MS = 2400L
+        private const val GUEST_STARTUP_GRACE_MS = 3000L
+        private const val HARD_SEEK_DRIFT_MS = 1000L
+        private const val SOFT_RATE_DRIFT_MS = 150L
+        private const val PAUSE_ALIGN_DIFF_MS = 150L
+        private const val BUFFER_TRUE_DEBOUNCE_MS = 450L
+
+        private val NOTICE_BANNER_KINDS = setOf(
+            "peer_joined",
+            "peer_left",
+            "host_changed",
+            "media_change",
+            "buffering",
+            "buffer_ready",
+            "force_sync",
+            "options",
+        )
+    }
+}

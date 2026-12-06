@@ -20,6 +20,7 @@ import com.stremio.mobile.download.OfflineDatabase
 import com.stremio.mobile.download.StorageVolumeManager
 import com.stremio.mobile.download.TorrentDownloadEngine
 import com.stremio.mobile.download.WatchProgressSyncManager
+import com.stremio.mobile.partysync.PartySyncController
 import com.stremio.mobile.update.ApkInstaller
 import com.stremio.mobile.update.UpdateRepository
 
@@ -68,5 +69,9 @@ class AppContainer(context: Context) {
         core = core,
         authRepository = authRepository,
         queueManager = downloadQueueManager,
+    )
+    val partySyncController = PartySyncController(
+        context = context.applicationContext,
+        playbackManager = playbackManager,
     )
 }

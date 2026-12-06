@@ -90,6 +90,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val streamsState by viewModel.streamsState.collectAsStateWithLifecycle()
     val isPlayerOpen by viewModel.isPlayerOpen.collectAsStateWithLifecycle()
+    val partySyncState by viewModel.partySyncState.collectAsStateWithLifecycle()
     val rootGlobalTheme = remember(
         state.globalUiStyle,
         state.glassEffectsMode,
@@ -189,6 +190,9 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onSetPreferredDownloadQuality = viewModel::setPreferredDownloadQuality,
                     onSetSmartAutoDeleteWatched = viewModel::setSmartAutoDeleteWatched,
                     onSetSmartDownloadNextEpisode = viewModel::setSmartDownloadNextEpisode,
+                    partyRoomCode = partySyncState.room?.code,
+                    partyUnreadCount = partySyncState.unreadChatCount,
+                    onOpenParty = viewModel::openPartySheet,
                 )
             } else {
                 AuthFlow(
@@ -607,6 +611,30 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     glassHapticsEnabled = state.glassHapticsEnabled,
                     hapticsIntensity = state.hapticsIntensity,
                     liquidGlassTuning = state.liquidGlassTuning,
+                    partyRoomCode = partySyncState.room?.code,
+                    partyUnreadCount = partySyncState.unreadChatCount,
+                    partyBannerText = partySyncState.bannerNotice,
+                    onOpenParty = viewModel::openPartySheet,
+                    onUserPlayPause = viewModel::onPlayerUserPlayPause,
+                    onUserSeek = viewModel::onPlayerUserSeek,
+                    onUserSpeed = viewModel::onPlayerUserSpeed,
+                )
+            }
+
+            if (partySyncState.isSheetOpen) {
+                PartySyncSheet(
+                    state = partySyncState,
+                    onDismiss = viewModel::closePartySheet,
+                    onCreateRoom = viewModel::createPartyRoom,
+                    onJoinRoom = viewModel::joinPartyRoom,
+                    onLeaveRoom = viewModel::leavePartyRoom,
+                    onSendChat = viewModel::sendPartyChat,
+                    onSetHostOnlyControl = viewModel::setPartyHostOnlyControl,
+                    onForceSync = viewModel::forcePartySync,
+                    onSyncToHost = viewModel::syncPartyToHost,
+                    onUpdateDisplayName = viewModel::updatePartyDisplayName,
+                    onUpdateServerUrl = viewModel::updatePartyServerUrl,
+                    onResetServerUrl = viewModel::resetPartyServerUrl,
                 )
             }
 
@@ -755,6 +783,9 @@ private fun BoardScreen(
     onSetPreferredDownloadQuality: (String) -> Unit,
     onSetSmartAutoDeleteWatched: (Boolean) -> Unit,
     onSetSmartDownloadNextEpisode: (Boolean) -> Unit,
+    partyRoomCode: String? = null,
+    partyUnreadCount: Int = 0,
+    onOpenParty: () -> Unit = {},
 ) {
     var settingsSubScreen by rememberSaveable { mutableStateOf(SettingsSubScreen.Main) }
 
@@ -840,6 +871,9 @@ private fun BoardScreen(
             item {
                 BoardHeader(
                     onOpenSearch = onOpenSearch,
+                    partyRoomCode = partyRoomCode,
+                    partyUnreadCount = partyUnreadCount,
+                    onOpenParty = onOpenParty,
                 )
             }
             if (!state.isDeviceOnline &&
