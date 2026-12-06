@@ -12,8 +12,10 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
@@ -95,16 +97,32 @@ class ExoStreamPlayer(
             }
         }
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                /* minBufferMs = */ 15_000,
+                /* maxBufferMs = */ 50_000,
+                /* bufferForPlaybackMs = */ 1_500,
+                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+            )
+            .setBackBuffer(30_000, true)
+            .build()
+
         ExoPlayer.Builder(appContext)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .setRenderersFactory(renderersFactory)
             .build()
+            .apply {
+                setSeekParameters(SeekParameters.CLOSEST_SYNC)
+            }
     }
 
     private var playerView: PlayerView? = null
     private var currentUri: Uri? = null
     private var currentStartPositionMs: Long = 0L
-    private var currentSubtitles: List<ExternalSubtitle> = emptyList()
+    private var availableExternalSubtitles: List<ExternalSubtitle> = emptyList()
+    private var attachedExternalSubtitle: ExternalSubtitle? = null
+    private var selectedExternalSubtitleId: String? = null
     private var currentPreferredSubtitleLang: String? = null
     private var currentSubtitleStyle = PlayerSubtitleStyle()
 
@@ -135,7 +153,7 @@ class ExoStreamPlayer(
         scope.launch {
             while (isActive) {
                 publishState()
-                delay(500)
+                delay(250)
             }
         }
     }
@@ -161,10 +179,12 @@ class ExoStreamPlayer(
     ) {
         currentUri = uri
         currentStartPositionMs = startPositionMs
-        currentSubtitles = subtitles
+        availableExternalSubtitles = subtitles.distinctBy { it.id }
+        attachedExternalSubtitle = null
+        selectedExternalSubtitleId = null
         currentPreferredSubtitleLang = preferredSubtitleLang
 
-        val mediaItem = buildMediaItem(uri, subtitles, preferredSubtitleLang)
+        val mediaItem = buildMediaItem(uri, null)
         exoPlayer.setMediaItem(mediaItem, startPositionMs)
         exoPlayer.prepare()
         publishState(error = null, ended = false)
@@ -174,7 +194,7 @@ class ExoStreamPlayer(
         mutableRuntimeState.value = mutableRuntimeState.value.copy(error = null, ended = false)
         currentUri?.let { uri ->
             val resumePosition = exoPlayer.currentPosition.coerceAtLeast(currentStartPositionMs)
-            exoPlayer.setMediaItem(buildMediaItem(uri, currentSubtitles, currentPreferredSubtitleLang), resumePosition)
+            exoPlayer.setMediaItem(buildMediaItem(uri, attachedExternalSubtitle), resumePosition)
         }
         exoPlayer.prepare()
         exoPlayer.play()
@@ -220,13 +240,46 @@ class ExoStreamPlayer(
     }
 
     override fun selectSubtitleTrack(id: String) {
+        if (id.startsWith(EXTERNAL_SUB_PREFIX)) {
+            val externalId = id.removePrefix(EXTERNAL_SUB_PREFIX)
+            val sub = availableExternalSubtitles.firstOrNull { it.id == externalId } ?: return
+            selectedExternalSubtitleId = sub.id
+            enableTextTracks()
+            if (attachedExternalSubtitle?.id == sub.id) {
+                val attachedGroup = exoPlayer.currentTracks.groups.firstOrNull { group ->
+                    group.type == C.TRACK_TYPE_TEXT &&
+                        (0 until group.length).any { idx ->
+                            val fmt = group.getTrackFormat(idx)
+                            fmt.id == sub.id || group.mediaTrackGroup.id == sub.id
+                        }
+                }
+                val builder = exoPlayer.trackSelectionParameters.buildUpon()
+                if (attachedGroup != null) {
+                    builder.setOverrideForType(TrackSelectionOverride(attachedGroup.mediaTrackGroup, 0))
+                } else {
+                    builder.clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                }
+                exoPlayer.trackSelectionParameters = builder.build()
+                publishState()
+            } else {
+                attachedExternalSubtitle = sub
+                exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .build()
+                rebuildMediaItemPreservingPlayback()
+            }
+            return
+        }
         val parsed = ExoTrackId.parse(id) ?: return
         if (parsed.type != PlayerTrackType.SUBTITLE) return
+        selectedExternalSubtitleId = null
         enableTextTracks()
         selectTrack(parsed, C.TRACK_TYPE_TEXT)
     }
 
     override fun disableSubtitles() {
+        selectedExternalSubtitleId = null
         val disabledTypes = exoPlayer.trackSelectionParameters.disabledTrackTypes.toMutableSet()
         disabledTypes.add(C.TRACK_TYPE_TEXT)
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
@@ -243,26 +296,31 @@ class ExoStreamPlayer(
     }
 
     override fun addExternalSubtitleTracks(tracks: List<ExternalSubtitle>) {
-        val unique = (currentSubtitles + tracks)
+        val unique = (availableExternalSubtitles + tracks)
             .distinctBy { it.id }
-        if (unique.size == currentSubtitles.size) return
-        currentSubtitles = unique
-        rebuildMediaItemPreservingPlayback()
+        if (unique.size == availableExternalSubtitles.size) return
+        availableExternalSubtitles = unique
+        // Publish newly discovered external subtitles to UI without interrupting active playback.
+        publishState()
     }
 
     override fun addLocalSubtitle(track: ExternalSubtitle) {
         currentPreferredSubtitleLang = LanguageCatalog.LOCAL_SUBTITLES_LANGUAGE
-        addExternalSubtitleTracks(
-            listOf(
-                track.copy(
-                    lang = track.lang.ifBlank { LanguageCatalog.LOCAL_SUBTITLES_LANGUAGE },
-                    origin = "LOCAL",
-                    embedded = false,
-                    local = true,
-                )
-            )
+        val localTrack = track.copy(
+            lang = track.lang.ifBlank { LanguageCatalog.LOCAL_SUBTITLES_LANGUAGE },
+            origin = "LOCAL",
+            embedded = false,
+            local = true,
         )
+        availableExternalSubtitles = (availableExternalSubtitles + localTrack).distinctBy { it.id }
+        selectedExternalSubtitleId = localTrack.id
+        attachedExternalSubtitle = localTrack
         enableTextTracks()
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+        rebuildMediaItemPreservingPlayback()
     }
 
     override fun release() {
@@ -310,7 +368,7 @@ class ExoStreamPlayer(
         val position = exoPlayer.currentPosition.coerceAtLeast(0L)
         val wasPlaying = exoPlayer.isPlaying || exoPlayer.playWhenReady
         val speed = exoPlayer.playbackParameters.speed
-        exoPlayer.setMediaItem(buildMediaItem(uri, currentSubtitles, currentPreferredSubtitleLang), position)
+        exoPlayer.setMediaItem(buildMediaItem(uri, attachedExternalSubtitle), position)
         exoPlayer.prepare()
         exoPlayer.setPlaybackSpeed(speed)
         if (wasPlaying) {
@@ -323,21 +381,22 @@ class ExoStreamPlayer(
 
     private fun buildMediaItem(
         uri: Uri,
-        subtitles: List<ExternalSubtitle>,
-        preferredSubtitleLang: String?,
+        activeExternal: ExternalSubtitle?,
     ): MediaItem {
-        val subtitleConfigs = subtitles.map { sub ->
-            val isDefault = preferredSubtitleLang != null &&
-                LanguageCatalog.matches(sub.lang, preferredSubtitleLang)
-            val baseLabel = sub.label ?: sub.lang
-            val label = if (sub.source != null) "$baseLabel (${sub.source})" else baseLabel
-            MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub.url))
-                .setId(sub.id)
-                .setMimeType(inferSubtitleMime(sub.url))
-                .setLanguage(sub.lang)
-                .setLabel(label)
-                .setSelectionFlags(if (isDefault) C.SELECTION_FLAG_DEFAULT else 0)
-                .build()
+        val subtitleConfigs = if (activeExternal != null) {
+            val baseLabel = activeExternal.label ?: activeExternal.lang
+            val label = if (activeExternal.source != null) "$baseLabel (${activeExternal.source})" else baseLabel
+            listOf(
+                MediaItem.SubtitleConfiguration.Builder(Uri.parse(activeExternal.url))
+                    .setId(activeExternal.id)
+                    .setMimeType(inferSubtitleMime(activeExternal.url))
+                    .setLanguage(activeExternal.lang)
+                    .setLabel(label)
+                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+                    .build()
+            )
+        } else {
+            emptyList()
         }
         return MediaItem.Builder()
             .setUri(uri)
@@ -393,19 +452,19 @@ class ExoStreamPlayer(
 
     private fun getTrackOptions(trackType: Int): List<PlayerTrackOption> {
         val options = mutableListOf<PlayerTrackOption>()
+        val subtitlesDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        val attached = attachedExternalSubtitle
         for ((groupIndex, group) in exoPlayer.currentTracks.groups.withIndex()) {
             if (group.type != trackType) continue
             for (trackIndex in 0 until group.length) {
                 val format = group.getTrackFormat(trackIndex)
-                val externalSubtitle = if (trackType == C.TRACK_TYPE_TEXT) {
-                    findExternalSubtitle(format.id, group.mediaTrackGroup.id, format.label, format.language)
-                } else {
-                    null
+                if (trackType == C.TRACK_TYPE_TEXT && attached != null &&
+                    (format.id == attached.id || group.mediaTrackGroup.id == attached.id)
+                ) {
+                    continue
                 }
                 val lang = LanguageCatalog.toCode(format.language)
-                    ?: LanguageCatalog.toCode(externalSubtitle?.lang)
-                val label = externalSubtitle?.let { buildExternalSubtitleLabel(it) }
-                    ?: format.label
+                val label = format.label
                     ?: lang?.uppercase(Locale.ROOT)
                     ?: if (trackType == C.TRACK_TYPE_AUDIO) {
                         "Track ${options.size + 1}"
@@ -413,6 +472,11 @@ class ExoStreamPlayer(
                         "Subtitles ${options.size + 1}"
                     }
                 val optionType = if (trackType == C.TRACK_TYPE_AUDIO) PlayerTrackType.AUDIO else PlayerTrackType.SUBTITLE
+                val isSelected = if (trackType == C.TRACK_TYPE_TEXT) {
+                    !subtitlesDisabled && selectedExternalSubtitleId == null && group.isTrackSelected(trackIndex)
+                } else {
+                    group.isTrackSelected(trackIndex)
+                }
                 options.add(
                     PlayerTrackOption(
                         id = ExoTrackId(
@@ -422,16 +486,38 @@ class ExoStreamPlayer(
                         ).encode(),
                         type = optionType,
                         label = label,
-                        language = format.language ?: externalSubtitle?.lang,
-                        selected = group.isTrackSelected(trackIndex),
+                        language = format.language,
+                        selected = isSelected,
                         languageCode = lang,
-                        origin = externalSubtitle?.origin ?: if (trackType == C.TRACK_TYPE_TEXT) "EMBEDDED" else "AUDIO",
-                        url = externalSubtitle?.url,
-                        fallbackUrl = externalSubtitle?.fallbackUrl,
-                        addonSubtitleId = externalSubtitle?.addonSubtitleId,
-                        embedded = trackType == C.TRACK_TYPE_TEXT && externalSubtitle == null,
-                        local = externalSubtitle?.local == true,
-                        exclusive = externalSubtitle?.exclusive == true,
+                        origin = if (trackType == C.TRACK_TYPE_TEXT) "EMBEDDED" else "AUDIO",
+                        url = null,
+                        fallbackUrl = null,
+                        addonSubtitleId = null,
+                        embedded = trackType == C.TRACK_TYPE_TEXT,
+                        local = false,
+                        exclusive = false,
+                    )
+                )
+            }
+        }
+        if (trackType == C.TRACK_TYPE_TEXT) {
+            availableExternalSubtitles.forEach { sub ->
+                val lang = LanguageCatalog.toCode(sub.lang)
+                options.add(
+                    PlayerTrackOption(
+                        id = "$EXTERNAL_SUB_PREFIX${sub.id}",
+                        type = PlayerTrackType.SUBTITLE,
+                        label = buildExternalSubtitleLabel(sub),
+                        language = sub.lang,
+                        selected = !subtitlesDisabled && selectedExternalSubtitleId == sub.id,
+                        languageCode = lang,
+                        origin = sub.origin,
+                        url = sub.url,
+                        fallbackUrl = sub.fallbackUrl,
+                        addonSubtitleId = sub.addonSubtitleId,
+                        embedded = false,
+                        local = sub.local,
+                        exclusive = sub.exclusive,
                     )
                 )
             }
@@ -439,24 +525,13 @@ class ExoStreamPlayer(
         return options
     }
 
-    private fun findExternalSubtitle(
-        formatId: String?,
-        groupId: String?,
-        label: String?,
-        language: String?,
-    ): ExternalSubtitle? {
-        return currentSubtitles.firstOrNull { subtitle ->
-            subtitle.id == formatId || subtitle.id == groupId
-        } ?: currentSubtitles.firstOrNull { subtitle ->
-            subtitle.label != null &&
-                subtitle.label == label &&
-                LanguageCatalog.matches(subtitle.lang, language)
-        }
-    }
-
     private fun buildExternalSubtitleLabel(subtitle: ExternalSubtitle): String {
         val base = subtitle.label?.takeIf { it.isNotBlank() } ?: subtitle.lang.uppercase(Locale.ROOT)
         return if (subtitle.source != null) "$base (${subtitle.source})" else base
+    }
+
+    companion object {
+        private const val EXTERNAL_SUB_PREFIX = "ext:"
     }
 }
 

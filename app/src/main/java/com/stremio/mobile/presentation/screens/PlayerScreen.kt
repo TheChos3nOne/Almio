@@ -336,7 +336,14 @@ fun PlayerScreen(
         }
     }
 
-    LaunchedEffect(player, activeUri, runtimeState.subtitleTracks, profileSettings?.subtitlesLanguage, profileSettings?.subtitlesAutoSelect) {
+    LaunchedEffect(
+        player,
+        activeUri,
+        runtimeState.subtitleTracks,
+        runtimeState.durationMs > 0L || runtimeState.audioTracks.isNotEmpty(),
+        profileSettings?.subtitlesLanguage,
+        profileSettings?.subtitlesAutoSelect,
+    ) {
         if (player == null || subtitleDefaultApplied) return@LaunchedEffect
         val settingsLanguage = profileSettings?.subtitlesLanguage
         val autoSelect = profileSettings?.subtitlesAutoSelect ?: true
@@ -345,6 +352,7 @@ fun PlayerScreen(
             subtitleDefaultApplied = true
             return@LaunchedEffect
         }
+        if (runtimeState.durationMs <= 0L && runtimeState.audioTracks.isEmpty()) return@LaunchedEffect
         if (runtimeState.subtitleTracks.isEmpty()) return@LaunchedEffect
 
         val savedTrack = getPlayerStreamState()?.subtitleTrack

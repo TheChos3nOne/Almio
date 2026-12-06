@@ -55,8 +55,8 @@ android {
         applicationId = "com.almio.mobile"
         minSdk = 24
         targetSdk = 37
-        versionCode = stringPropertyOrEnv("VERSION_CODE")?.toIntOrNull() ?: 2
-        versionName = stringPropertyOrEnv("VERSION_NAME") ?: "1.1.0"
+        versionCode = stringPropertyOrEnv("VERSION_CODE")?.toIntOrNull() ?: 3
+        versionName = stringPropertyOrEnv("VERSION_NAME") ?: "1.1.1"
         ndk {
             abiFilters.addAll(supportedAbis)
         }

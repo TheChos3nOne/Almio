@@ -50,6 +50,7 @@ class PartySyncController(
     private var lastSentBufferState: Boolean? = null
     private var lastGuestAutoLoadKey: String? = null
     private var lastHostBroadcastKey: String? = null
+    private var activeMedia: PartyMediaState? = null
     private var initialPlayAdoptedKey: String? = null
     private var wasPlayingSnapshot = false
     private var pausedPositionMs = 0L
@@ -181,6 +182,9 @@ class PartySyncController(
     fun forceSyncFromHost() {
         val room = client.room ?: return
         if (!room.isHost) return
+        if (room.media == null) {
+            activeMedia?.let { broadcastHostMedia(it) }
+        }
         val runtime = playbackManager.getPlayer()?.runtimeState?.value
         val pos = runtime?.positionMs ?: pausedPositionMs
         val status = if (runtime?.isPlaying == true) "playing" else "paused"
@@ -225,6 +229,7 @@ class PartySyncController(
         activeNudgeRate = null
 
         if (!open) {
+            activeMedia = null
             if (isInRoom() && client.room != null) {
                 client.sendBufferState(false, null)
             }
@@ -256,7 +261,17 @@ class PartySyncController(
         }
 
         client.room?.let { activeRoom ->
+            if (activeRoom.isHost && activeRoom.media == null) {
+                activeMedia?.let { broadcastHostMedia(it) }
+            }
             onRoomStateForPlayer(activeRoom, isInitial = true)
+        }
+    }
+
+    fun setActiveMedia(media: PartyMediaState?) {
+        activeMedia = media
+        if (media != null && client.room?.isHost == true) {
+            broadcastHostMedia(media)
         }
     }
 
@@ -266,12 +281,31 @@ class PartySyncController(
         positionMs: Long,
         speed: Float,
     ) {
+        activeMedia = media
+        broadcastHostMedia(
+            media = media,
+            explicitIsPlaying = isPlaying,
+            explicitPositionMs = positionMs,
+            explicitSpeed = speed,
+        )
+    }
+
+    private fun broadcastHostMedia(
+        media: PartyMediaState,
+        explicitIsPlaying: Boolean? = null,
+        explicitPositionMs: Long? = null,
+        explicitSpeed: Float? = null,
+    ) {
         val room = client.room ?: return
         if (!room.isHost) return
         val key = "${room.code}:${media.identityKey()}"
-        if (lastHostBroadcastKey == key) return
+        if (lastHostBroadcastKey == key && room.media != null) return
         lastHostBroadcastKey = key
         initialPlayAdoptedKey = null
+        val runtime = playbackManager.getPlayer()?.runtimeState?.value
+        val isPlaying = explicitIsPlaying ?: runtime?.isPlaying ?: playbackManager.state.value.isPlaying
+        val positionMs = explicitPositionMs ?: runtime?.positionMs ?: pausedPositionMs
+        val speed = explicitSpeed ?: runtime?.speed ?: 1.0f
         client.sendMediaChange(
             media = media,
             initialStatus = if (isPlaying) "playing" else "paused",
@@ -368,6 +402,9 @@ class PartySyncController(
         }
 
         val media = nextRoom.media
+        if (nextRoom.isHost && media == null && isPlayerOpen) {
+            activeMedia?.let { broadcastHostMedia(it) }
+        }
         if (!nextRoom.isHost && media != null) {
             val mediaKey = media.identityKey()
             if (mediaKey.isNotEmpty() && lastGuestAutoLoadKey != mediaKey) {

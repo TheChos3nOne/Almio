@@ -1564,31 +1564,26 @@ class MainViewModel(
             playerOpen.value = true
             observeAddonSubtitlesForPlayback()
             startHealthWatch(option)
-            if (partySyncController.isHostInRoom()) {
-                val currentStreams = streams.value
-                val metaId = currentStreams.forItem?.id
-                val contentType = currentStreams.forItem?.type ?: "movie"
-                val videoId = currentStreams.selectedVideoId
-                    ?: currentStreams.forItem?.continueWatchingVideoId
-                    ?: metaId
-                val sanitized = PartySyncMediaSanitizer.fromStreamOption(
-                    option = option,
-                    contentType = contentType,
-                    metaId = metaId,
-                    videoId = videoId,
-                    displayTitle = playbackDisplayTitle() ?: option.name,
-                    addonBaseUrl = option.core.streamRequest.base,
-                )
-                if (sanitized != null) {
-                    val runtime = playbackRepository.getPlayer()?.runtimeState?.value
-                    partySyncController.onHostMediaLoaded(
-                        media = sanitized,
-                        isPlaying = runtime?.isPlaying != false,
-                        positionMs = runtime?.positionMs ?: 0L,
-                        speed = runtime?.speed ?: 1.0f,
-                    )
-                }
-            }
+            val currentStreams = streams.value
+            val contentType = currentStreams.forItem?.type
+                ?: option.core.metaRequest?.path?.type
+                ?: option.core.streamRequest.path.type
+            val metaId = currentStreams.forItem?.id
+                ?: option.core.metaRequest?.path?.id
+                ?: option.core.streamRequest.path.id.substringBefore(':')
+            val videoId = currentStreams.selectedVideoId
+                ?: option.core.streamRequest.path.id
+                ?: currentStreams.forItem?.continueWatchingVideoId
+                ?: metaId
+            val sanitized = PartySyncMediaSanitizer.fromStreamOption(
+                option = option,
+                contentType = contentType,
+                metaId = metaId,
+                videoId = videoId,
+                displayTitle = playbackDisplayTitle() ?: option.name,
+                addonBaseUrl = option.core.streamRequest.base,
+            )
+            partySyncController.setActiveMedia(sanitized)
         }
     }
 
@@ -2445,17 +2440,7 @@ class MainViewModel(
             streams.value = streams.value.copy(isResolving = false, isOpen = false)
             selectedDetails.value = null
             playerOpen.value = true
-            if (partySyncController.isHostInRoom()) {
-                PartySyncMediaSanitizer.fromDownloadItem(item)?.let { sanitized ->
-                    val runtime = playbackRepository.getPlayer()?.runtimeState?.value
-                    partySyncController.onHostMediaLoaded(
-                        media = sanitized,
-                        isPlaying = runtime?.isPlaying != false,
-                        positionMs = runtime?.positionMs ?: 0L,
-                        speed = runtime?.speed ?: 1.0f,
-                    )
-                }
-            }
+            partySyncController.setActiveMedia(PartySyncMediaSanitizer.fromDownloadItem(item))
         }
     }
 
@@ -3313,6 +3298,7 @@ class MainViewModel(
                     streams.value = streams.value.copy(isResolving = false, isOpen = false)
                     selectedDetails.value = null
                     partySyncController.setActiveSyncModeLabel("Synced (Offline File)")
+                    partySyncController.setActiveMedia(media)
                     playerOpen.value = true
                     return@launch
                 }
@@ -3346,6 +3332,7 @@ class MainViewModel(
                         partySyncController.setActiveSyncModeLabel(
                             if (media.isDebridSanitized) "Synced (P2P Match)" else "Synced (Stream)",
                         )
+                        partySyncController.setActiveMedia(media)
                         playerOpen.value = true
                         return@launch
                     }
@@ -3367,6 +3354,7 @@ class MainViewModel(
                     streams.value = streams.value.copy(isResolving = false, isOpen = false)
                     selectedDetails.value = null
                     partySyncController.setActiveSyncModeLabel("Synced (Direct)")
+                    partySyncController.setActiveMedia(media)
                     playerOpen.value = true
                     return@launch
                 }

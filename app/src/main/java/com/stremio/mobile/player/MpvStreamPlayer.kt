@@ -34,6 +34,8 @@ class MpvStreamPlayer(
     private var surfaceReady = false
     private var released = false
     private var fileLoaded = false
+    private var loadRequested = false
+    private var desiredPaused = false
     private var eofReached = false
     private val addedSubtitleIds = mutableSetOf<String>()
     private var resizeMode = PlayerResizeMode.FIT
@@ -77,7 +79,6 @@ class MpvStreamPlayer(
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
                     fileLoaded = true
                     addMissingExternalSubtitles()
-                    if (currentStartPositionMs > 0) seekTo(currentStartPositionMs)
                     publishState(error = null, ended = false)
                 }
                 MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
@@ -101,7 +102,7 @@ class MpvStreamPlayer(
         scope.launch {
             while (isActive) {
                 publishState()
-                delay(500)
+                delay(250)
             }
         }
     }
@@ -145,6 +146,7 @@ class MpvStreamPlayer(
         currentSubtitles = subtitles
         currentPreferredSubtitleLang = preferredSubtitleLang
         fileLoaded = false
+        loadRequested = false
         eofReached = false
         addedSubtitleIds.clear()
         mutableRuntimeState.value = PlayerRuntimeState(isBuffering = true)
@@ -154,6 +156,7 @@ class MpvStreamPlayer(
     override fun retry() {
         currentStartPositionMs = mutableRuntimeState.value.positionMs
         fileLoaded = false
+        loadRequested = false
         eofReached = false
         addedSubtitleIds.clear()
         mutableRuntimeState.value = mutableRuntimeState.value.copy(error = null, ended = false, isBuffering = true)
@@ -161,12 +164,14 @@ class MpvStreamPlayer(
     }
 
     override fun play() {
+        desiredPaused = false
         if (!initialized) return
         MPVLib.setPropertyBoolean("pause", false)
         publishState()
     }
 
     override fun pause() {
+        desiredPaused = true
         if (!initialized) return
         MPVLib.setPropertyBoolean("pause", true)
         publishState()
@@ -174,7 +179,7 @@ class MpvStreamPlayer(
 
     override fun seekTo(positionMs: Long) {
         if (!initialized) return
-        MPVLib.setPropertyDouble("time-pos", positionMs / 1000.0)
+        MPVLib.command(arrayOf("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute+keyframes"))
         publishState()
     }
 
@@ -245,8 +250,9 @@ class MpvStreamPlayer(
     private fun loadIfReady(force: Boolean = false) {
         val uri = currentUri ?: return
         if (!initialized || !surfaceReady) return
-        if (!force && fileLoaded) return
+        if (!force && (fileLoaded || loadRequested)) return
 
+        loadRequested = true
         val targetPath = if (uri.scheme.equals("file", ignoreCase = true)) {
             uri.path ?: uri.toString()
         } else {
@@ -259,7 +265,7 @@ class MpvStreamPlayer(
             arrayOf("loadfile", targetPath, "replace")
         }
         MPVLib.command(command)
-        MPVLib.setPropertyBoolean("pause", false)
+        MPVLib.setPropertyBoolean("pause", desiredPaused)
         publishState(error = null, ended = false)
     }
 
