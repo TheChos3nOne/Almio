@@ -107,4 +107,13 @@ class PartySyncUnitTest {
         val buffering = playing.copy(status = "buffering", positionMs = 18_000L)
         assertEquals(18_000L, PartySyncMediaSanitizer.estimateTargetPositionMs(buffering, 90_000L))
     }
+
+    @Test
+    fun bufferingConsensusReportsWhilePlayingOrBufferingWithTwoOrMorePeers() {
+        assertTrue(PartySyncController.shouldReportBuffering(peerCount = 2, roomPlaybackStatus = "playing", isBuffering = true))
+        assertTrue(PartySyncController.shouldReportBuffering(peerCount = 2, roomPlaybackStatus = "buffering", isBuffering = true))
+        assertFalse(PartySyncController.shouldReportBuffering(peerCount = 2, roomPlaybackStatus = "paused", isBuffering = true))
+        assertFalse(PartySyncController.shouldReportBuffering(peerCount = 1, roomPlaybackStatus = "playing", isBuffering = true))
+        assertFalse(PartySyncController.shouldReportBuffering(peerCount = 2, roomPlaybackStatus = "playing", isBuffering = false))
+    }
 }

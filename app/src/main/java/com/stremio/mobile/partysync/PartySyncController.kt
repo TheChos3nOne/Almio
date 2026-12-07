@@ -104,7 +104,9 @@ class PartySyncController(
                         val currentRoom = client.room
                         if (currentRoom != null) {
                             _uiState.update { it.copy(room = currentRoom) }
-                            if (isPlayerOpen && !currentRoom.isHost) {
+                            val isBufferingLocally = lastSentBufferState == true ||
+                                playbackManager.getPlayer()?.runtimeState?.value?.isBuffering == true
+                            if (isPlayerOpen && !currentRoom.isHost && !isBufferingLocally) {
                                 applyRemotePlayback(event.playback, isHardSync = false)
                             }
                         }
@@ -401,6 +403,13 @@ class PartySyncController(
             }
         }
 
+        val selfBuffering = nextRoom.peers.firstOrNull { it.id == nextRoom.selfId }?.buffering == true
+        if (!selfBuffering && lastSentBufferState == true && kind in BUFFER_RESET_KINDS) {
+            lastSentBufferState = false
+            bufferDebounceJob?.cancel()
+            bufferDebounceJob = null
+        }
+
         val media = nextRoom.media
         if (nextRoom.isHost && media == null && isPlayerOpen) {
             activeMedia?.let { broadcastHostMedia(it) }
@@ -440,12 +449,20 @@ class PartySyncController(
             postLoadAlignJob?.cancel()
             postLoadAlignJob = scope.launch {
                 delay(1500L)
-                client.room?.takeIf { !it.isHost }?.let { refreshed ->
-                    applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                val buffering1 = lastSentBufferState == true ||
+                    playbackManager.getPlayer()?.runtimeState?.value?.isBuffering == true
+                if (!buffering1) {
+                    client.room?.takeIf { !it.isHost }?.let { refreshed ->
+                        applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                    }
                 }
                 delay(2000L)
-                client.room?.takeIf { !it.isHost }?.let { refreshed ->
-                    applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                val buffering2 = lastSentBufferState == true ||
+                    playbackManager.getPlayer()?.runtimeState?.value?.isBuffering == true
+                if (!buffering2) {
+                    client.room?.takeIf { !it.isHost }?.let { refreshed ->
+                        applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                    }
                 }
             }
             return
@@ -478,35 +495,48 @@ class PartySyncController(
             }
         }
 
-        val bufferingAllowed = now > guestStartupGuardUntilMs && now > suppressOutgoingUntilMs && room.peers.size >= 2
-        if (bufferingAllowed && runtime.isPlaying) {
-            if (runtime.isBuffering && lastSentBufferState != true) {
-                if (bufferDebounceJob?.isActive != true) {
-                    bufferDebounceJob = scope.launch {
-                        delay(BUFFER_TRUE_DEBOUNCE_MS)
-                        val latest = playbackManager.getPlayer()?.runtimeState?.value
-                        if (isPlayerOpen && latest?.isBuffering == true && lastSentBufferState != true) {
-                            lastSentBufferState = true
-                            client.sendBufferState(true, latest.positionMs)
-                        }
+        val shouldBuffer = shouldReportBuffering(
+            peerCount = room.peers.size,
+            roomPlaybackStatus = room.playback.status,
+            isBuffering = runtime.isBuffering,
+        )
+        if (shouldBuffer) {
+            if (lastSentBufferState != true && bufferDebounceJob?.isActive != true) {
+                bufferDebounceJob = scope.launch {
+                    delay(BUFFER_TRUE_DEBOUNCE_MS)
+                    val latest = playbackManager.getPlayer()?.runtimeState?.value
+                    val latestRoom = client.room
+                    val stillShouldBuffer = latestRoom != null && shouldReportBuffering(
+                        peerCount = latestRoom.peers.size,
+                        roomPlaybackStatus = latestRoom.playback.status,
+                        isBuffering = latest?.isBuffering == true,
+                    )
+                    if (isPlayerOpen && stillShouldBuffer && lastSentBufferState != true) {
+                        lastSentBufferState = true
+                        client.sendBufferState(true, latest?.positionMs)
                     }
                 }
-            } else if (!runtime.isBuffering) {
-                bufferDebounceJob?.cancel()
-                if (lastSentBufferState == true) {
-                    lastSentBufferState = false
-                    client.sendBufferState(false, runtime.positionMs)
-                }
             }
-        } else if (!runtime.isBuffering && lastSentBufferState == true) {
+        } else if (!runtime.isBuffering) {
             bufferDebounceJob?.cancel()
-            lastSentBufferState = false
-            client.sendBufferState(false, runtime.positionMs)
+            bufferDebounceJob = null
+            if (lastSentBufferState == true) {
+                lastSentBufferState = false
+                client.sendBufferState(false, runtime.positionMs)
+            }
+        } else {
+            bufferDebounceJob?.cancel()
+            bufferDebounceJob = null
         }
 
-        if (_uiState.value.isGuestLocked && now > suppressOutgoingUntilMs) {
+        if (_uiState.value.isGuestLocked &&
+            now > suppressOutgoingUntilMs &&
+            !runtime.isBuffering &&
+            lastSentBufferState != true &&
+            room.playback.status != "buffering"
+        ) {
             val shouldPlay = room.playback.status == "playing"
-            if (runtime.isPlaying != shouldPlay) {
+            if (playbackManager.state.value.isPlaying != shouldPlay) {
                 applyRemotePlayback(room.playback, isHardSync = false)
             }
         }
@@ -549,7 +579,7 @@ class PartySyncController(
                 playbackManager.play()
             }
         } else {
-            if (runtime.isPlaying) {
+            if (runtime.isPlaying || playbackManager.state.value.isPlaying) {
                 playbackManager.pause()
             }
             pausedPositionMs = playback.positionMs
@@ -606,5 +636,22 @@ class PartySyncController(
             "force_sync",
             "options",
         )
+
+        private val BUFFER_RESET_KINDS = setOf(
+            "play",
+            "pause",
+            "force_sync",
+            "buffer_ready",
+            "buffer_timeout",
+            "media_change",
+        )
+
+        internal fun shouldReportBuffering(
+            peerCount: Int,
+            roomPlaybackStatus: String,
+            isBuffering: Boolean,
+        ): Boolean = isBuffering &&
+            peerCount >= 2 &&
+            (roomPlaybackStatus == "playing" || roomPlaybackStatus == "buffering")
     }
 }
