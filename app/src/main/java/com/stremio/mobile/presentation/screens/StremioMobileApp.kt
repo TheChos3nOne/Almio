@@ -624,6 +624,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
             if (partySyncState.isSheetOpen) {
                 PartySyncSheet(
                     state = partySyncState,
+                    isPlayerOpen = isPlayerOpen,
                     onDismiss = viewModel::closePartySheet,
                     onCreateRoom = viewModel::createPartyRoom,
                     onJoinRoom = viewModel::joinPartyRoom,

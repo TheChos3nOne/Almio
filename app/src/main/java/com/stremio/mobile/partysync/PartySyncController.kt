@@ -44,6 +44,9 @@ class PartySyncController(
     private val _guestMediaLoadRequests = MutableSharedFlow<PartyMediaState>(extraBufferCapacity = 8)
     val guestMediaLoadRequests: SharedFlow<PartyMediaState> = _guestMediaLoadRequests.asSharedFlow()
 
+    private val _guestExitPlayerRequests = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val guestExitPlayerRequests: SharedFlow<String> = _guestExitPlayerRequests.asSharedFlow()
+
     private var isPlayerOpen = false
     private var playerObserverJob: Job? = null
     private var heartbeatJob: Job? = null
@@ -212,12 +215,17 @@ class PartySyncController(
         if (room.isHost) return
         val media = room.media
         if (media != null && (!isPlayerOpen || media.identityKey() != lastGuestAutoLoadKey)) {
+            closeSheet()
             lastGuestAutoLoadKey = media.identityKey()
             _guestMediaLoadRequests.tryEmit(media)
             return
         }
         applyRemotePlayback(room.playback, isHardSync = true)
         showBanner("Synced to host", 2000L)
+    }
+
+    fun showNoticeBanner(message: String, durationMs: Long = 3200L) {
+        showBanner(message, durationMs)
     }
 
     fun setActiveSyncModeLabel(label: String?) {
@@ -244,9 +252,15 @@ class PartySyncController(
         lastHardSeekAtMs = 0L
 
         if (!open) {
+            val hadActiveHostStream = client.room?.isHost == true &&
+                (client.room?.media != null || activeMedia != null)
             activeMedia = null
+            lastHostBroadcastKey = null
             if (isInRoom() && client.room != null) {
                 client.sendBufferState(false, null)
+                if (hadActiveHostStream) {
+                    client.sendMediaClear()
+                }
             }
             _uiState.update { it.copy(activeSyncModeLabel = null) }
             return
@@ -438,11 +452,18 @@ class PartySyncController(
         if (nextRoom.isHost && media == null && isPlayerOpen) {
             activeMedia?.let { broadcastHostMedia(it) }
         }
-        if (!nextRoom.isHost && media != null) {
-            val mediaKey = media.identityKey()
-            if (mediaKey.isNotEmpty() && lastGuestAutoLoadKey != mediaKey) {
-                lastGuestAutoLoadKey = mediaKey
-                _guestMediaLoadRequests.tryEmit(media)
+        if (!nextRoom.isHost) {
+            if (media != null) {
+                val mediaKey = media.identityKey()
+                if (mediaKey.isNotEmpty() && lastGuestAutoLoadKey != mediaKey) {
+                    lastGuestAutoLoadKey = mediaKey
+                    _guestMediaLoadRequests.tryEmit(media)
+                }
+            } else {
+                lastGuestAutoLoadKey = null
+                if (shouldExitGuestPlayer(nextRoom.isHost, isPlayerOpen, media, kind)) {
+                    _guestExitPlayerRequests.tryEmit(noticeText?.takeIf { it.isNotBlank() } ?: "Host exited the stream")
+                }
             }
         }
 
@@ -731,6 +752,7 @@ class PartySyncController(
             "peer_left",
             "host_changed",
             "media_change",
+            "media_cleared",
             "buffering",
             "buffer_ready",
             "force_sync",
@@ -744,6 +766,7 @@ class PartySyncController(
             "buffer_ready",
             "buffer_timeout",
             "media_change",
+            "media_cleared",
         )
 
         internal fun computeDriftSpeed(
@@ -784,5 +807,21 @@ class PartySyncController(
         ): Boolean = isBuffering &&
             peerCount >= 2 &&
             (roomPlaybackStatus == "playing" || roomPlaybackStatus == "buffering")
+
+        internal fun shouldExitGuestPlayer(
+            isHost: Boolean,
+            isPlayerOpen: Boolean,
+            media: PartyMediaState?,
+            noticeKind: String?,
+        ): Boolean = !isHost && isPlayerOpen && media == null && noticeKind == "media_cleared"
+
+        internal fun guestSyncActionLabel(
+            isPlayerOpen: Boolean,
+            hasMedia: Boolean,
+        ): String? = when {
+            !hasMedia -> null
+            isPlayerOpen -> "Sync to Host"
+            else -> "Return to Stream"
+        }
     }
 }

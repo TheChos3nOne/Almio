@@ -160,4 +160,56 @@ class PartySyncUnitTest {
             ),
         )
     }
+
+    @Test
+    fun shouldExitGuestPlayerOnlyWhenGuestInPlayerReceivesMediaCleared() {
+        assertTrue(
+            PartySyncController.shouldExitGuestPlayer(
+                isHost = false,
+                isPlayerOpen = true,
+                media = null,
+                noticeKind = "media_cleared",
+            ),
+        )
+        assertFalse(
+            PartySyncController.shouldExitGuestPlayer(
+                isHost = true,
+                isPlayerOpen = true,
+                media = null,
+                noticeKind = "media_cleared",
+            ),
+        )
+        assertFalse(
+            PartySyncController.shouldExitGuestPlayer(
+                isHost = false,
+                isPlayerOpen = false,
+                media = null,
+                noticeKind = "media_cleared",
+            ),
+        )
+        assertFalse(
+            PartySyncController.shouldExitGuestPlayer(
+                isHost = false,
+                isPlayerOpen = true,
+                media = PartyMediaState(title = "Active"),
+                noticeKind = "media_cleared",
+            ),
+        )
+        assertFalse(
+            PartySyncController.shouldExitGuestPlayer(
+                isHost = false,
+                isPlayerOpen = true,
+                media = null,
+                noticeKind = "peer_left",
+            ),
+        )
+    }
+
+    @Test
+    fun guestSyncActionLabelShowsReturnToStreamOutsidePlayerAndSyncToHostInside() {
+        assertNull(PartySyncController.guestSyncActionLabel(isPlayerOpen = false, hasMedia = false))
+        assertNull(PartySyncController.guestSyncActionLabel(isPlayerOpen = true, hasMedia = false))
+        assertEquals("Return to Stream", PartySyncController.guestSyncActionLabel(isPlayerOpen = false, hasMedia = true))
+        assertEquals("Sync to Host", PartySyncController.guestSyncActionLabel(isPlayerOpen = true, hasMedia = true))
+    }
 }

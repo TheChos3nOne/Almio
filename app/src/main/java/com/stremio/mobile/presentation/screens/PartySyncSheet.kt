@@ -74,11 +74,13 @@ import com.stremio.mobile.core.theme.AccentGreen
 import com.stremio.mobile.core.theme.AccentPurple
 import com.stremio.mobile.core.theme.MutedText
 import com.stremio.mobile.partysync.PartySyncClient
+import com.stremio.mobile.partysync.PartySyncController
 import com.stremio.mobile.partysync.PartyUiState
 
 @Composable
 fun PartySyncSheet(
     state: PartyUiState,
+    isPlayerOpen: Boolean = false,
     onDismiss: () -> Unit,
     onCreateRoom: (String) -> Unit,
     onJoinRoom: (String, String) -> Unit,
@@ -485,15 +487,21 @@ fun PartySyncSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Button(
-                                onClick = onSyncToHost,
-                                colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                shape = RoundedCornerShape(10.dp),
-                            ) {
-                                Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("Sync to Host", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            val actionLabel = PartySyncController.guestSyncActionLabel(
+                                isPlayerOpen = isPlayerOpen,
+                                hasMedia = room.media != null,
+                            )
+                            if (actionLabel != null) {
+                                Button(
+                                    onClick = onSyncToHost,
+                                    colors = ButtonDefaults.buttonColors(containerColor = AccentPurple),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(actionLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         }
                     }

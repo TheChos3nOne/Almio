@@ -209,6 +209,14 @@ class PartySyncClient(context: Context) {
         })
     }
 
+    fun sendMediaClear() {
+        if (!_connected.value || room?.isHost != true) return
+        sendJson(JSONObject().apply {
+            put("type", "media_change")
+            put("media", JSONObject.NULL)
+        })
+    }
+
     fun sendPlaybackEvent(action: String, positionMs: Long? = null, playbackRate: Float? = null) {
         if (!_connected.value || room == null) return
         sendJson(JSONObject().apply {

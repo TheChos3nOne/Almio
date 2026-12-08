@@ -366,6 +366,14 @@ class MainViewModel(
                 handlePartyGuestMediaRequest(media)
             }
         }
+        viewModelScope.launch {
+            partySyncController.guestExitPlayerRequests.collect { reason ->
+                if (playerOpen.value) {
+                    closePlayer()
+                    partySyncController.showNoticeBanner(reason, 3200L)
+                }
+            }
+        }
     }
 
     private fun observeCoreAuth() {
