@@ -105,6 +105,7 @@ interface Player {
     fun play()
     fun pause()
     fun seekTo(positionMs: Long)
+    fun seekToExact(positionMs: Long) = seekTo(positionMs)
     fun setPlaybackSpeed(speed: Float)
     fun setResizeMode(mode: PlayerResizeMode)
     fun selectAudioTrack(id: String)

@@ -62,6 +62,7 @@ class PartySyncController(
     private var wasPlayingSnapshot = false
     private var pausedPositionMs = 0L
     private var activeNudgeRate: Float? = null
+    private var lastHardSeekAtMs = 0L
 
     init {
         scope.launch {
@@ -240,6 +241,7 @@ class PartySyncController(
         lastSentBufferState = null
         initialPlayAdoptedKey = null
         activeNudgeRate = null
+        lastHardSeekAtMs = 0L
 
         if (!open) {
             activeMedia = null
@@ -492,7 +494,7 @@ class PartySyncController(
             return
         }
 
-        applyRemotePlayback(room.playback, isHardSync = isInitial || kind == "force_sync")
+        applyRemotePlayback(room.playback, isHardSync = isInitial || kind == "force_sync" || kind == "seek")
     }
 
     private fun onPlayerRuntimeTick(runtime: PlayerRuntimeState) {
@@ -584,8 +586,16 @@ class PartySyncController(
             val hardThreshold = if (isHardSync) 250L else HARD_SEEK_DRIFT_MS
             val isHost = client.room?.isHost == true
             val driftSpeed = computeDriftSpeed(isHost = isHost, baseRate = baseRate, diffMs = diffMs)
-            if (absDiffMs > hardThreshold) {
-                player.seekTo(targetPosMs)
+            val nowMs = System.currentTimeMillis()
+            if (absDiffMs > hardThreshold &&
+                shouldAllowHardSeek(
+                    isExplicitSync = isHardSync,
+                    nowMs = nowMs,
+                    lastHardSeekAtMs = lastHardSeekAtMs,
+                )
+            ) {
+                lastHardSeekAtMs = nowMs
+                player.seekToExact(targetPosMs)
                 if (abs(runtime.speed - baseRate) > 0.01f || activeNudgeRate != null) {
                     activeNudgeRate = null
                     player.setPlaybackSpeed(baseRate)
@@ -610,7 +620,8 @@ class PartySyncController(
             pausedPositionMs = playback.positionMs
             val pauseThreshold = if (isHardSync) 100L else PAUSE_ALIGN_DIFF_MS
             if (abs(playback.positionMs - runtime.positionMs) > pauseThreshold) {
-                player.seekTo(playback.positionMs)
+                lastHardSeekAtMs = System.currentTimeMillis()
+                player.seekToExact(playback.positionMs)
             }
             if (activeNudgeRate != null || abs(runtime.speed - baseRate) > 0.01f) {
                 activeNudgeRate = null
@@ -630,6 +641,7 @@ class PartySyncController(
         lastHostBroadcastKey = null
         initialPlayAdoptedKey = null
         activeNudgeRate = null
+        lastHardSeekAtMs = 0L
     }
 
     private fun showBanner(text: String, timeoutMs: Long) {
@@ -705,6 +717,7 @@ class PartySyncController(
         private const val SOFT_RATE_DRIFT_MS = 150L
         private const val PAUSE_ALIGN_DIFF_MS = 150L
         private const val BUFFER_TRUE_DEBOUNCE_MS = 450L
+        private const val SYNC_TICK_HARD_SEEK_COOLDOWN_MS = 4000L
 
         private val PLAYBACK_ACTION_BANNER_KINDS = setOf(
             "play",
@@ -756,6 +769,13 @@ class PartySyncController(
                 "%d:%02d".format(minutes, seconds)
             }
         }
+
+        internal fun shouldAllowHardSeek(
+            isExplicitSync: Boolean,
+            nowMs: Long,
+            lastHardSeekAtMs: Long,
+            cooldownMs: Long = SYNC_TICK_HARD_SEEK_COOLDOWN_MS,
+        ): Boolean = isExplicitSync || (nowMs - lastHardSeekAtMs) >= cooldownMs
 
         internal fun shouldReportBuffering(
             peerCount: Int,

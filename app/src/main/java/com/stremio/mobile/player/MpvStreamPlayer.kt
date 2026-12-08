@@ -183,6 +183,12 @@ class MpvStreamPlayer(
         publishState()
     }
 
+    override fun seekToExact(positionMs: Long) {
+        if (!initialized) return
+        MPVLib.command(arrayOf("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute+exact"))
+        publishState()
+    }
+
     override fun setPlaybackSpeed(speed: Float) {
         if (!initialized) return
         MPVLib.setPropertyDouble("speed", speed.toDouble())

@@ -216,6 +216,13 @@ class ExoStreamPlayer(
     }
 
     override fun seekTo(positionMs: Long) {
+        exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        exoPlayer.seekTo(positionMs)
+        publishState()
+    }
+
+    override fun seekToExact(positionMs: Long) {
+        exoPlayer.setSeekParameters(SeekParameters.EXACT)
         exoPlayer.seekTo(positionMs)
         publishState()
     }

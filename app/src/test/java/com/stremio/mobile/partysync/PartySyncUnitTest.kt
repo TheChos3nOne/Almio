@@ -132,4 +132,32 @@ class PartySyncUnitTest {
         // Guest behind host: gently speeds up above baseRate
         assertEquals(1.05f, PartySyncController.computeDriftSpeed(isHost = false, baseRate = 1.0f, diffMs = 400L)!!, 0.001f)
     }
+
+    @Test
+    fun hardSeekCooldownBlocksRapidSyncTicksButAllowsExplicitSeeks() {
+        // Recent seek within 4s blocks periodic SyncTick re-seeking
+        assertFalse(
+            PartySyncController.shouldAllowHardSeek(
+                isExplicitSync = false,
+                nowMs = 12_000L,
+                lastHardSeekAtMs = 10_000L,
+            ),
+        )
+        // After 4s cooldown, SyncTick hard-seek is allowed again
+        assertTrue(
+            PartySyncController.shouldAllowHardSeek(
+                isExplicitSync = false,
+                nowMs = 14_500L,
+                lastHardSeekAtMs = 10_000L,
+            ),
+        )
+        // Explicit seek / force_sync bypasses cooldown immediately
+        assertTrue(
+            PartySyncController.shouldAllowHardSeek(
+                isExplicitSync = true,
+                nowMs = 10_200L,
+                lastHardSeekAtMs = 10_000L,
+            ),
+        )
+    }
 }
