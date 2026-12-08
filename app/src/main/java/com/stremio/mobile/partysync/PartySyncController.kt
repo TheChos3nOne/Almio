@@ -1,6 +1,10 @@
 package com.stremio.mobile.partysync
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import com.stremio.mobile.player.PlaybackManager
 import com.stremio.mobile.player.PlayerRuntimeState
 import kotlinx.coroutines.CoroutineScope
@@ -17,7 +21,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 class PartySyncController(
     context: Context,
@@ -84,15 +91,16 @@ class PartySyncController(
                     }
 
                     is PartyClientEvent.ChatReceived -> {
-                        val isUnread = !_uiState.value.isSheetOpen && event.message.senderId != client.clientId
+                        val isFromOther = event.message.senderId != client.clientId
+                        val isUnread = !_uiState.value.isSheetOpen && isFromOther
                         _uiState.update { state ->
                             state.copy(
                                 chatMessages = (state.chatMessages + event.message).takeLast(100),
                                 unreadChatCount = if (isUnread) state.unreadChatCount + 1 else state.unreadChatCount,
                             )
                         }
-                        if (isUnread) {
-                            showBanner("${event.message.senderName}: ${event.message.text}", 3200L)
+                        if (!_uiState.value.isSheetOpen && (isFromOther || isPlayerOpen)) {
+                            showBanner("${event.message.senderName}: ${event.message.text}", 4000L)
                         }
                     }
 
@@ -168,6 +176,9 @@ class PartySyncController(
     }
 
     fun leaveRoom() {
+        if (activeNudgeRate != null) {
+            playbackManager.getPlayer()?.setPlaybackSpeed(1.0f)
+        }
         client.leaveRoom()
         resetRoomSessionState()
     }
@@ -257,7 +268,8 @@ class PartySyncController(
                 if (!room.isHost || room.playback.status != "playing") continue
                 val runtime = playbackManager.getPlayer()?.runtimeState?.value ?: continue
                 if (runtime.isPlaying) {
-                    client.sendPlaybackEvent("heartbeat", runtime.positionMs, runtime.speed)
+                    val safeSpeed = if (activeNudgeRate != null) room.playback.playbackRate else runtime.speed
+                    client.sendPlaybackEvent("heartbeat", runtime.positionMs, safeSpeed)
                 }
             }
         }
@@ -397,9 +409,19 @@ class PartySyncController(
 
         val kind = event.noticeKind
         val noticeText = event.noticeText
-        if (!noticeText.isNullOrBlank() && event.noticeActorId != nextRoom.selfId) {
-            if (kind in NOTICE_BANNER_KINDS) {
-                showBanner(noticeText, 2600L)
+        if (kind == "peer_joined" && event.noticeActorId != nextRoom.selfId) {
+            playJoinChime()
+        }
+        if (!noticeText.isNullOrBlank()) {
+            val isPlaybackAction = kind in PLAYBACK_ACTION_BANNER_KINDS
+            val isOtherRoomNotice = event.noticeActorId != nextRoom.selfId && kind in NOTICE_BANNER_KINDS
+            if (isPlaybackAction || isOtherRoomNotice) {
+                val bannerText = if (kind == "seek") {
+                    "$noticeText (${formatMediaTime(nextRoom.playback.positionMs)})"
+                } else {
+                    noticeText
+                }
+                showBanner(bannerText, 2800L)
             }
         }
 
@@ -433,7 +455,9 @@ class PartySyncController(
 
         val kind = room.lastEventKind
         if (kind == "options") return
-        if (kind == "room_created" && room.isHost) return
+        val isMembershipEvent = kind == "peer_joined" || kind == "peer_left" || kind == "host_changed"
+        if (room.isHost && (kind == "room_created" || isMembershipEvent)) return
+        if (!room.isHost && !isInitial && isMembershipEvent) return
         if (room.lastActorId != null &&
             room.lastActorId == room.selfId &&
             kind != "force_sync" &&
@@ -558,17 +582,18 @@ class PartySyncController(
 
         if (shouldPlay) {
             val hardThreshold = if (isHardSync) 250L else HARD_SEEK_DRIFT_MS
+            val isHost = client.room?.isHost == true
+            val driftSpeed = computeDriftSpeed(isHost = isHost, baseRate = baseRate, diffMs = diffMs)
             if (absDiffMs > hardThreshold) {
                 player.seekTo(targetPosMs)
                 if (abs(runtime.speed - baseRate) > 0.01f || activeNudgeRate != null) {
                     activeNudgeRate = null
                     player.setPlaybackSpeed(baseRate)
                 }
-            } else if (absDiffMs > SOFT_RATE_DRIFT_MS) {
-                val nudge = (baseRate + if (diffMs > 0) 0.05f else -0.05f).coerceIn(0.5f, 4.0f)
-                if (abs(runtime.speed - nudge) > 0.01f) {
-                    activeNudgeRate = nudge
-                    player.setPlaybackSpeed(nudge)
+            } else if (driftSpeed != null) {
+                if (abs(runtime.speed - driftSpeed) > 0.01f) {
+                    activeNudgeRate = driftSpeed
+                    player.setPlaybackSpeed(driftSpeed)
                 }
             } else if (activeNudgeRate != null || abs(runtime.speed - baseRate) > 0.01f) {
                 activeNudgeRate = null
@@ -616,6 +641,61 @@ class PartySyncController(
         }
     }
 
+    private fun playJoinChime() {
+        scope.launch(Dispatchers.Default) {
+            runCatching {
+                val sampleRate = 44_100
+                val durationMs = 260
+                val totalSamples = sampleRate * durationMs / 1000
+                val samples = ShortArray(totalSamples)
+                val firstEnd = sampleRate * 110 / 1000
+                val secondStart = sampleRate * 90 / 1000
+                for (i in 0 until totalSamples) {
+                    var sum = 0.0
+                    if (i < firstEnd) {
+                        val t = i.toDouble() / sampleRate
+                        val env = ((firstEnd - i).toDouble() / firstEnd).coerceIn(0.0, 1.0)
+                        sum += sin(2.0 * PI * 523.25 * t) * env
+                    }
+                    if (i >= secondStart) {
+                        val rel = i - secondStart
+                        val rem = (totalSamples - secondStart).coerceAtLeast(1)
+                        val t = rel.toDouble() / sampleRate
+                        val env = ((rem - rel).toDouble() / rem).coerceIn(0.0, 1.0)
+                        sum += sin(2.0 * PI * 659.25 * t) * env
+                    }
+                    samples[i] = (sum * 0.22 * Short.MAX_VALUE).roundToInt()
+                        .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                        .toShort()
+                }
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val format = AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build()
+                val track = AudioTrack(
+                    attrs,
+                    format,
+                    samples.size * 2,
+                    AudioTrack.MODE_STATIC,
+                    AudioManager.AUDIO_SESSION_ID_GENERATE,
+                )
+                try {
+                    track.write(samples, 0, samples.size)
+                    track.play()
+                    delay(durationMs.toLong() + 80L)
+                } finally {
+                    runCatching { track.stop() }
+                    track.release()
+                }
+            }
+        }
+    }
+
     companion object {
         private const val HEARTBEAT_INTERVAL_MS = 1500L
         private const val SUPPRESS_OUTGOING_MS = 1400L
@@ -625,6 +705,13 @@ class PartySyncController(
         private const val SOFT_RATE_DRIFT_MS = 150L
         private const val PAUSE_ALIGN_DIFF_MS = 150L
         private const val BUFFER_TRUE_DEBOUNCE_MS = 450L
+
+        private val PLAYBACK_ACTION_BANNER_KINDS = setOf(
+            "play",
+            "pause",
+            "seek",
+            "rate",
+        )
 
         private val NOTICE_BANNER_KINDS = setOf(
             "peer_joined",
@@ -645,6 +732,30 @@ class PartySyncController(
             "buffer_timeout",
             "media_change",
         )
+
+        internal fun computeDriftSpeed(
+            isHost: Boolean,
+            baseRate: Float,
+            diffMs: Long,
+        ): Float? {
+            if (isHost) return null
+            // Only speed up when slightly behind (diffMs > SOFT_RATE_DRIFT_MS); never slow down below baseRate
+            if (diffMs <= SOFT_RATE_DRIFT_MS) return null
+            return (baseRate + 0.05f).coerceIn(baseRate, 4.0f)
+        }
+
+        internal fun formatMediaTime(ms: Long): String {
+            if (ms <= 0L) return "0:00"
+            val totalSec = ms / 1000L
+            val hours = totalSec / 3600L
+            val minutes = (totalSec % 3600L) / 60L
+            val seconds = totalSec % 60L
+            return if (hours > 0L) {
+                "%d:%02d:%02d".format(hours, minutes, seconds)
+            } else {
+                "%d:%02d".format(minutes, seconds)
+            }
+        }
 
         internal fun shouldReportBuffering(
             peerCount: Int,

@@ -116,4 +116,20 @@ class PartySyncUnitTest {
         assertFalse(PartySyncController.shouldReportBuffering(peerCount = 1, roomPlaybackStatus = "playing", isBuffering = true))
         assertFalse(PartySyncController.shouldReportBuffering(peerCount = 2, roomPlaybackStatus = "playing", isBuffering = false))
     }
+
+    @Test
+    fun driftCorrectionOnlySpeedsUpGuestsAndNeverSlowsDownOrNudgesHost() {
+        // Host must never be nudged off its base playback rate
+        assertNull(PartySyncController.computeDriftSpeed(isHost = true, baseRate = 1.0f, diffMs = 450L))
+        assertNull(PartySyncController.computeDriftSpeed(isHost = true, baseRate = 1.0f, diffMs = -450L))
+
+        // Guest slightly ahead of host stays at normal speed (never slowed down below 1.0x)
+        assertNull(PartySyncController.computeDriftSpeed(isHost = false, baseRate = 1.0f, diffMs = -450L))
+
+        // Within tolerance: no nudge
+        assertNull(PartySyncController.computeDriftSpeed(isHost = false, baseRate = 1.0f, diffMs = 100L))
+
+        // Guest behind host: gently speeds up above baseRate
+        assertEquals(1.05f, PartySyncController.computeDriftSpeed(isHost = false, baseRate = 1.0f, diffMs = 400L)!!, 0.001f)
+    }
 }

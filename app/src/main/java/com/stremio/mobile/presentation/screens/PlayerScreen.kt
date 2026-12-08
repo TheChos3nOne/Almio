@@ -929,23 +929,23 @@ fun PlayerScreen(
             }
         }
 
-        // PartySync non-intrusive toast banner (buffering, chat, host lock alerts)
+        // PartySync non-intrusive toast banner (playback actions, buffering, chat, host lock alerts)
         if (!partyBannerText.isNullOrBlank()) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 24.dp, start = 24.dp, end = 24.dp)
-                    .clip(RoundedCornerShape(999.dp))
+                    .clip(RoundedCornerShape(16.dp))
                     .background(Color(0xD9161526))
-                    .border(1.dp, AccentPurple.copy(alpha = 0.65f), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .border(1.dp, AccentPurple.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 16.dp, vertical = 9.dp),
             ) {
                 Text(
                     text = partyBannerText,
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
             }

@@ -4,7 +4,9 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.text.format.DateFormat
 import android.widget.Toast
+import java.util.Date
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -564,9 +566,17 @@ fun PartySyncSheet(
                                 }
                             } else {
                                 items(state.chatMessages, key = { it.id.ifEmpty { "${it.senderId}-${it.serverTime}" } }) { msg ->
+                                    val timeLabel = remember(msg.serverTime) {
+                                        if (msg.serverTime > 0L) {
+                                            DateFormat.getTimeFormat(context).format(Date(msg.serverTime))
+                                        } else {
+                                            ""
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
                                         Text(
                                             text = "${msg.senderName}:",
@@ -578,7 +588,15 @@ fun PartySyncSheet(
                                             text = msg.text,
                                             color = Color.White,
                                             fontSize = 12.sp,
+                                            modifier = Modifier.weight(1f),
                                         )
+                                        if (timeLabel.isNotEmpty()) {
+                                            Text(
+                                                text = timeLabel,
+                                                color = MutedText,
+                                                fontSize = 10.sp,
+                                            )
+                                        }
                                     }
                                 }
                             }
