@@ -434,6 +434,7 @@ class MainViewModel(
                 )
 
                 if (state is StreamingServerState.Ready) {
+                    core.reloadStreamingServer()
                     fetchStreamingServerSettingsDirectly()
                 }
             }
@@ -444,7 +445,7 @@ class MainViewModel(
         lastServerActivityMs = System.currentTimeMillis()
         serverController.start()
         when (val state = serverController.state.value) {
-            is StreamingServerState.Ready -> Unit
+            is StreamingServerState.Ready -> core.reloadStreamingServer()
             is StreamingServerState.Failed -> error(state.message)
             StreamingServerState.Starting -> error("Streaming server is still starting")
             StreamingServerState.Stopped -> error("Streaming server did not start")
@@ -489,11 +490,17 @@ class MainViewModel(
                         cacheSize = if (settingsObj.has("cacheSize") && !settingsObj.isNull("cacheSize")) settingsObj.optDouble("cacheSize") else null,
                         proxyStreamsEnabled = settingsObj.optBoolean("proxyStreamsEnabled", current?.proxyStreamsEnabled ?: true),
                         btMaxConnections = settingsObj.optLong("btMaxConnections", current?.btMaxConnections ?: 200L),
-                        btHandshakeTimeout = settingsObj.optLong("btHandshakeTimeout", current?.btHandshakeTimeout ?: 200L),
-                        btRequestTimeout = settingsObj.optLong("btRequestTimeout", current?.btRequestTimeout ?: 10L),
-                        btDownloadSpeedSoftLimit = settingsObj.optDouble("btDownloadSpeedSoftLimit", current?.btDownloadSpeedSoftLimit ?: 1.0),
-                        btDownloadSpeedHardLimit = settingsObj.optDouble("btDownloadSpeedHardLimit", current?.btDownloadSpeedHardLimit ?: 2.0),
-                        btMinPeersForStable = settingsObj.optLong("btMinPeersForStable", current?.btMinPeersForStable ?: 10L)
+                        btHandshakeTimeout = StremioCore.sanitizeBtTimeoutMs(
+                            settingsObj.optLong("btHandshakeTimeout", current?.btHandshakeTimeout ?: 20_000L),
+                            20_000L,
+                        ),
+                        btRequestTimeout = StremioCore.sanitizeBtTimeoutMs(
+                            settingsObj.optLong("btRequestTimeout", current?.btRequestTimeout ?: 10_000L),
+                            10_000L,
+                        ),
+                        btDownloadSpeedSoftLimit = settingsObj.optDouble("btDownloadSpeedSoftLimit", current?.btDownloadSpeedSoftLimit ?: 0.0),
+                        btDownloadSpeedHardLimit = settingsObj.optDouble("btDownloadSpeedHardLimit", current?.btDownloadSpeedHardLimit ?: 0.0),
+                        btMinPeersForStable = settingsObj.optLong("btMinPeersForStable", current?.btMinPeersForStable ?: 5L)
                     )
                     serverSettings.value = newSettings
                     isSeedingEnabled.value = settingsObj.optBoolean("seedingEnabled", true)

@@ -16,6 +16,7 @@ import com.stremio.mobile.player.PlayerTrackOption
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 class PlaybackRepository(
@@ -102,8 +103,27 @@ class PlaybackRepository(
         engine: PlayerEngine = PlayerEngine.EXO,
         displayTitle: String? = null,
     ): Boolean {
-        val url = runCatching { core.resolvePlayableUrl(option.core).first() }.getOrNull()
-            ?: core.directUrl(option.core.stream)
+        val tramvai = option.core.stream.source as? com.stremio.core.types.resource.Stream.Source.Tramvai
+        val url = if (tramvai != null) {
+            withTimeoutOrNull(TORRENT_RESOLVE_TIMEOUT_MS) {
+                core.resolvePlayableUrl(option.core).first()
+            }?.takeIf { it.isNotBlank() } ?: run {
+                val guessedIdx = StremioCore.createTorrentOnServer(
+                    baseUrl = StremioCore.STREAMING_SERVER_BASE,
+                    torrent = tramvai.value,
+                )
+                StremioCore.buildTorrentStreamUrl(
+                    baseUrl = StremioCore.STREAMING_SERVER_BASE,
+                    infoHash = tramvai.value.infoHash,
+                    fileIndex = tramvai.value.fileIdx ?: guessedIdx,
+                    announce = tramvai.value.announce,
+                    fileMustInclude = tramvai.value.fileMustInclude,
+                )
+            }
+        } else {
+            runCatching { core.resolvePlayableUrl(option.core).first() }.getOrNull()
+                ?: core.directUrl(option.core.stream)
+        }
 
         if (url.isNullOrBlank()) {
             return false
@@ -215,5 +235,9 @@ class PlaybackRepository(
 
     fun updateSubtitlePrefs(sizePercent: Int, offsetPercent: Int) {
         runCatching { core.updateSubtitleSettings(sizePercent = sizePercent, offsetPercent = offsetPercent) }
+    }
+
+    private companion object {
+        private const val TORRENT_RESOLVE_TIMEOUT_MS = 12_000L
     }
 }

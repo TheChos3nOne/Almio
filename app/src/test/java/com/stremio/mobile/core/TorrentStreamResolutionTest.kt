@@ -1,0 +1,115 @@
+package com.stremio.mobile.core
+
+import com.stremio.core.types.resource.Stream
+import com.stremio.core.types.resource.StreamBehaviorHints
+import com.stremio.core.types.resource.StreamDeepLinks
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TorrentStreamResolutionTest {
+
+    @Test
+    fun `normalizeTrackerUrls strips tracker prefix filters dht and deduplicates`() {
+        val raw = listOf(
+            " dht:abc123 ",
+            "tracker:udp://tracker.opentrackr.org:1337/announce",
+            "https://tracker.example.com/announce",
+            "UDP://tracker.opentrackr.org:1337/announce",
+            "tracker:udp://tracker.opentrackr.org:1337/announce",
+            "   ",
+            "tracker:",
+        )
+
+        val normalized = StremioCore.normalizeTrackerUrls(raw)
+        assertEquals(
+            listOf(
+                "udp://tracker.opentrackr.org:1337/announce",
+                "https://tracker.example.com/announce",
+                "UDP://tracker.opentrackr.org:1337/announce",
+            ),
+            normalized,
+        )
+    }
+
+    @Test
+    fun `buildTorrentStreamUrl encodes trackers and filters with lowercase infoHash`() {
+        val url = StremioCore.buildTorrentStreamUrl(
+            baseUrl = "http://127.0.0.1:11470/",
+            infoHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            fileIndex = null,
+            announce = listOf(
+                "tracker:udp://tracker.opentrackr.org:1337/announce",
+                "dht:deadbeef",
+            ),
+            fileMustInclude = listOf("S01E02", "1080p"),
+        )
+
+        assertEquals(
+            "http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/-1" +
+                "?tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&f=S01E02&f=1080p",
+            url,
+        )
+    }
+
+    @Test
+    fun `enrichLocalTorrentUrl preserves resolved fileIdx appends missing params and leaves remote URLs alone`() {
+        val tramvai = Stream.Tramvai(
+            infoHash = "abcdef0123456789abcdef0123456789abcdef01",
+            fileIdx = null,
+            announce = listOf(
+                "tracker:udp://tracker1.example:1337/announce",
+                "udp://tracker2.example:6969/announce",
+            ),
+            fileMustInclude = listOf("S01E02", "x265"),
+        )
+        val stream = Stream(
+            source = Stream.Source.Tramvai(tramvai),
+            behaviorHints = StreamBehaviorHints(notWebReady = false),
+            deepLinks = StreamDeepLinks(
+                player = "",
+                externalPlayer = StreamDeepLinks.ExternalPlayerLink(),
+            ),
+        )
+
+        val converted = "http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/4" +
+            "?tr=udp%3A%2F%2Ftracker1.example%3A1337%2Fannounce"
+        val enriched = StremioCore.enrichLocalTorrentUrl(converted, stream)
+
+        assertEquals(
+            "http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/4" +
+                "?tr=udp%3A%2F%2Ftracker1.example%3A1337%2Fannounce" +
+                "&tr=udp%3A%2F%2Ftracker2.example%3A6969%2Fannounce" +
+                "&f=S01E02&f=x265",
+            enriched,
+        )
+
+        val remote = "https://cdn.debrid.example/movie.mkv"
+        assertEquals(remote, StremioCore.enrichLocalTorrentUrl(remote, stream))
+    }
+
+    @Test
+    fun `buildCreateMagnetPayloadJson serializes infoHash trackers filters and guessFileIdx`() {
+        val torrent = Stream.Tramvai(
+            infoHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            fileIdx = null,
+            announce = listOf("udp://one:1337/a\"b", "udp://two:80/announce"),
+            fileMustInclude = listOf("Episode 01"),
+        )
+
+        val json = StremioCore.buildCreateMagnetPayloadJson(torrent)
+        assertTrue(json.contains(""""infoHash":"abcdef0123456789abcdef0123456789abcdef01""""))
+        assertTrue(json.contains(""""sources":["udp://one:1337/a\"b","udp://two:80/announce"]"""))
+        assertTrue(json.contains(""""fileMustInclude":["Episode 01"]"""))
+        assertTrue(json.contains(""""guessFileIdx":true"""))
+    }
+
+    @Test
+    fun `sanitizeBtTimeoutMs converts legacy seconds to milliseconds and preserves valid ms`() {
+        assertEquals(10_000L, StremioCore.sanitizeBtTimeoutMs(0L, 10_000L))
+        assertEquals(10_000L, StremioCore.sanitizeBtTimeoutMs(-5L, 10_000L))
+        assertEquals(10_000L, StremioCore.sanitizeBtTimeoutMs(10L, 10_000L))
+        assertEquals(20_000L, StremioCore.sanitizeBtTimeoutMs(20L, 20_000L))
+        assertEquals(15_000L, StremioCore.sanitizeBtTimeoutMs(15_000L, 10_000L))
+    }
+}

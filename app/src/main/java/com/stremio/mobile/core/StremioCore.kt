@@ -28,6 +28,7 @@ import com.stremio.core.types.addon.ResourceRequest
 import com.stremio.core.types.api.AuthRequest
 import com.stremio.core.types.profile.GDPRConsent
 import com.stremio.core.types.resource.Stream
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -36,7 +37,13 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 
 /**
  * One stream option surfaced for a meta item, paired with the addon request it came from so it
@@ -149,6 +156,19 @@ class StremioCore(context: Context) {
 
     fun updateSettings(settings: com.stremio.core.types.profile.Profile.Settings) {
         dispatch(Action(Action.Type.Ctx(ActionCtx(ActionCtx.Args.UpdateSettings(settings)))), Field.CTX)
+    }
+
+    fun reloadStreamingServer() {
+        dispatch(
+            Action(
+                Action.Type.StreamingServer(
+                    com.stremio.core.runtime.msg.ActionStreamingServer(
+                        com.stremio.core.runtime.msg.ActionStreamingServer.Args.Reload(pbandk.wkt.Empty()),
+                    ),
+                ),
+            ),
+            Field.STREAMING_SERVER,
+        )
     }
 
     fun updateStreamingServerSettings(settings: com.stremio.core.models.StreamingServer.Settings) {
@@ -498,15 +518,55 @@ class StremioCore(context: Context) {
             metaRequest = option.metaRequest,
             subtitlesPath = null,
         )
+        val tramvai = (option.stream.source as? Stream.Source.Tramvai)?.value
+        if (tramvai == null) {
+            return newStateFlow(Field.PLAYER)
+                .map { directUrl(getPlayer().stream) }
+                .onStart {
+                    dispatchLoad(ActionLoad.Args.Player(selected), Field.PLAYER)
+                    // Direct URL streams need no conversion.
+                    directUrl(option.stream)?.let { emit(it) }
+                }
+                .filter { it != null }
+                .map { it!! }
+        }
+
+        // Wait for stremio-core to convert torrent streams via POST /<infoHash>/create so trackers,
+        // file hints, and guessedFileIdx are registered before the player opens the loopback stream.
         return newStateFlow(Field.PLAYER)
-            .map { directUrl(getPlayer().stream) }
             .onStart {
                 dispatchLoad(ActionLoad.Args.Player(selected), Field.PLAYER)
-                // Direct URL streams need no conversion.
-                directUrl(option.stream)?.let { emit(it) }
+                emit(Unit)
             }
-            .filter { it != null }
-            .map { it!! }
+            .mapNotNull {
+                val player = getPlayer()
+                val converted = player.stream
+                when (val content = converted?.content) {
+                    is LoadableConvertedStream.Content.Ready -> {
+                        val url = directUrl(content.value)
+                        if (url != null && (player.selected?.stream == option.stream || url.contains(tramvai.infoHash, ignoreCase = true))) {
+                            enrichLocalTorrentUrl(url, option.stream)
+                        } else {
+                            null
+                        }
+                    }
+                    is LoadableConvertedStream.Content.Error -> {
+                        if (player.selected?.stream == option.stream) {
+                            val guessedIdx = createTorrentOnServer(STREAMING_SERVER_BASE, tramvai)
+                            buildTorrentStreamUrl(
+                                baseUrl = STREAMING_SERVER_BASE,
+                                infoHash = tramvai.infoHash,
+                                fileIndex = tramvai.fileIdx ?: guessedIdx,
+                                announce = tramvai.announce,
+                                fileMustInclude = tramvai.fileMustInclude,
+                            )
+                        } else {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+            }
     }
 
     fun getPlayer(): Player = Core.getState(Field.PLAYER)
@@ -597,7 +657,13 @@ class StremioCore(context: Context) {
             is Stream.Source.Url -> source.value.url
             is Stream.Source.Tramvai -> {
                 val t = source.value
-                "$STREAMING_SERVER_BASE/${t.infoHash}/${t.fileIdx ?: STREAMING_SERVER_AUTO_FILE_INDEX}"
+                buildTorrentStreamUrl(
+                    baseUrl = STREAMING_SERVER_BASE,
+                    infoHash = t.infoHash,
+                    fileIndex = t.fileIdx,
+                    announce = t.announce,
+                    fileMustInclude = t.fileMustInclude,
+                )
             }
             is Stream.Source.External -> source.value.externalUrl
             else -> null
@@ -630,5 +696,182 @@ class StremioCore(context: Context) {
         const val STREAMING_SERVER_BASE = "http://127.0.0.1:11470"
         const val STREAMING_SERVER_AUTO_FILE_INDEX = -1
         private const val DEVICE_NAME = "android"
+        private val GUESSED_FILE_IDX_REGEX = Regex(""""guessedFileIdx"\s*:\s*(\d+)""")
+
+        private fun encodeQueryComponent(value: String): String =
+            URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+        private fun escapeJsonString(value: String): String = buildString(value.length + 8) {
+            append('"')
+            for (ch in value) {
+                when (ch) {
+                    '\\' -> append("\\\\")
+                    '"' -> append("\\\"")
+                    '\b' -> append("\\b")
+                    '\u000C' -> append("\\f")
+                    '\n' -> append("\\n")
+                    '\r' -> append("\\r")
+                    '\t' -> append("\\t")
+                    else -> if (ch < ' ') {
+                        append("\\u").append(ch.code.toString(16).padStart(4, '0'))
+                    } else {
+                        append(ch)
+                    }
+                }
+            }
+            append('"')
+        }
+
+        fun sanitizeBtTimeoutMs(raw: Long, defaultMs: Long): Long = when {
+            raw <= 0L -> defaultMs
+            raw < 1_000L -> raw * 1_000L
+            else -> raw
+        }
+
+        fun normalizeTrackerUrls(announce: List<String>): List<String> {
+            return announce.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("dht:", ignoreCase = true) }
+                .map { entry ->
+                    if (entry.startsWith("tracker:", ignoreCase = true)) {
+                        entry.substring("tracker:".length).trim()
+                    } else {
+                        entry
+                    }
+                }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+        }
+
+        fun buildTorrentStreamUrl(
+            baseUrl: String,
+            infoHash: String,
+            fileIndex: Int?,
+            announce: List<String> = emptyList(),
+            fileMustInclude: List<String> = emptyList(),
+        ): String {
+            val cleanBase = baseUrl.trimEnd('/')
+            val cleanHash = infoHash.trim().lowercase()
+            val resolvedIdx = fileIndex ?: STREAMING_SERVER_AUTO_FILE_INDEX
+            val queryParts = mutableListOf<String>()
+            normalizeTrackerUrls(announce).forEach { tracker ->
+                queryParts.add("tr=${encodeQueryComponent(tracker)}")
+            }
+            fileMustInclude.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .forEach { filter ->
+                    queryParts.add("f=${encodeQueryComponent(filter)}")
+                }
+            val path = "$cleanBase/$cleanHash/$resolvedIdx"
+            return if (queryParts.isEmpty()) path else "$path?${queryParts.joinToString("&")}"
+        }
+
+        fun enrichLocalTorrentUrl(url: String, stream: Stream): String {
+            val torrent = (stream.source as? Stream.Source.Tramvai)?.value ?: return url
+            if (!url.startsWith(STREAMING_SERVER_BASE, ignoreCase = true)) {
+                return url
+            }
+
+            val query = url.substringAfter('?', missingDelimiterValue = "")
+            val existingTrackers = mutableSetOf<String>()
+            val existingFilters = mutableSetOf<String>()
+            if (query.isNotEmpty()) {
+                query.split('&').forEach { pair ->
+                    val eqIdx = pair.indexOf('=')
+                    if (eqIdx > 0) {
+                        val key = pair.substring(0, eqIdx)
+                        val rawVal = pair.substring(eqIdx + 1)
+                        val decoded = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal).trim()
+                        if (key == "tr" && decoded.isNotEmpty()) {
+                            val normalized = if (decoded.startsWith("tracker:", ignoreCase = true)) {
+                                decoded.substring("tracker:".length).trim()
+                            } else {
+                                decoded
+                            }
+                            if (normalized.isNotEmpty()) existingTrackers.add(normalized)
+                        } else if (key == "f" && decoded.isNotEmpty()) {
+                            existingFilters.add(decoded)
+                        }
+                    }
+                }
+            }
+
+            val extraParts = mutableListOf<String>()
+            normalizeTrackerUrls(torrent.announce).forEach { tracker ->
+                if (existingTrackers.add(tracker)) {
+                    extraParts.add("tr=${encodeQueryComponent(tracker)}")
+                }
+            }
+            torrent.fileMustInclude.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .forEach { filter ->
+                    if (existingFilters.add(filter)) {
+                        extraParts.add("f=${encodeQueryComponent(filter)}")
+                    }
+                }
+
+            if (extraParts.isEmpty()) return url
+            val trimmed = url.trimEnd('?', '&')
+            val sep = if (trimmed.contains('?')) "&" else "?"
+            return "$trimmed$sep${extraParts.joinToString("&")}"
+        }
+
+        fun buildCreateMagnetPayloadJson(torrent: Stream.Tramvai): String {
+            val cleanHash = torrent.infoHash.trim().lowercase()
+            val sources = torrent.announce.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(",") { escapeJsonString(it) }
+            val filters = torrent.fileMustInclude.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .joinToString(",") { escapeJsonString(it) }
+            val guessFileIdx = torrent.fileIdx == null
+            return """{"stream":{"infoHash":${escapeJsonString(cleanHash)}},"peerSearch":{"sources":[$sources]},"fileMustInclude":[$filters],"guessFileIdx":$guessFileIdx}"""
+        }
+
+        suspend fun createTorrentOnServer(
+            baseUrl: String,
+            torrent: Stream.Tramvai,
+            connectTimeoutMs: Int = 4_000,
+            readTimeoutMs: Int = 8_000,
+        ): Int? = withContext(Dispatchers.IO) {
+            val cleanHash = torrent.infoHash.trim().lowercase()
+            if (cleanHash.isEmpty()) return@withContext null
+            val endpoint = "${baseUrl.trimEnd('/')}/$cleanHash/create"
+            val payload = buildCreateMagnetPayloadJson(torrent)
+            runCatching {
+                val connection = URL(endpoint).openConnection() as HttpURLConnection
+                try {
+                    connection.requestMethod = "POST"
+                    connection.connectTimeout = connectTimeoutMs
+                    connection.readTimeout = readTimeoutMs
+                    connection.doOutput = true
+                    connection.setRequestProperty("Content-Type", "application/json")
+                    connection.setRequestProperty("Accept", "application/json")
+                    connection.outputStream.use { os ->
+                        os.write(payload.toByteArray(Charsets.UTF_8))
+                    }
+                    val code = connection.responseCode
+                    if (code !in 200..299) {
+                        Timber.w("POST %s returned HTTP %d", endpoint, code)
+                        return@runCatching null
+                    }
+                    val body = connection.inputStream.bufferedReader().use { it.readText() }
+                    GUESSED_FILE_IDX_REGEX.find(body)?.groupValues?.getOrNull(1)?.toIntOrNull()
+                } finally {
+                    connection.disconnect()
+                }
+            }.onFailure { error ->
+                Timber.w(error, "POST %s failed", endpoint)
+            }.getOrNull()
+        }
     }
 }
