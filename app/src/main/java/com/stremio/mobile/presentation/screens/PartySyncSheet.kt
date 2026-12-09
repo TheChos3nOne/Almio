@@ -11,6 +11,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,14 +26,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Groups
@@ -62,7 +66,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +79,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.stremio.mobile.core.theme.AccentGreen
 import com.stremio.mobile.core.theme.AccentPurple
 import com.stremio.mobile.core.theme.MutedText
+import com.stremio.mobile.partysync.PartyChatMessage
 import com.stremio.mobile.partysync.PartySyncClient
 import com.stremio.mobile.partysync.PartySyncController
 import com.stremio.mobile.partysync.PartyUiState
@@ -82,11 +89,13 @@ fun PartySyncSheet(
     state: PartyUiState,
     isPlayerOpen: Boolean = false,
     onDismiss: () -> Unit,
+    onOpenChatPopup: () -> Unit = {},
     onCreateRoom: (String) -> Unit,
     onJoinRoom: (String, String) -> Unit,
     onLeaveRoom: () -> Unit,
     onSendChat: (String) -> Unit,
     onSetHostOnlyControl: (Boolean) -> Unit,
+    onTransferHost: (String) -> Unit = {},
     onForceSync: () -> Unit,
     onSyncToHost: () -> Unit,
     onUpdateDisplayName: (String) -> Unit,
@@ -544,6 +553,23 @@ fun PartySyncSheet(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
                                 )
+                                if (room.isHost && !peer.isHost && !isSelf) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(AccentPurple.copy(alpha = 0.28f))
+                                            .border(1.dp, AccentPurple.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                                            .clickable { onTransferHost(peer.id) }
+                                            .padding(horizontal = 7.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = "Make Host",
+                                            color = Color(0xFFEDE9FE),
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -557,58 +583,50 @@ fun PartySyncSheet(
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        LazyColumn(
-                            state = chatListState,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 90.dp, max = 180.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            if (state.chatMessages.isEmpty()) {
-                                item {
-                                    Text(
-                                        text = "No messages yet — say hi to the party!",
-                                        color = MutedText,
-                                        fontSize = 12.sp,
+                            Text(
+                                text = "PARTY CHAT",
+                                color = MutedText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (isPlayerOpen) {
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .background(AccentPurple.copy(alpha = 0.22f))
+                                        .border(1.dp, AccentPurple.copy(alpha = 0.5f), RoundedCornerShape(999.dp))
+                                        .clickable { onOpenChatPopup() }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.OpenInNew,
+                                        contentDescription = null,
+                                        tint = Color(0xFFDDD6FE),
+                                        modifier = Modifier.size(12.dp),
                                     )
-                                }
-                            } else {
-                                items(state.chatMessages, key = { it.id.ifEmpty { "${it.senderId}-${it.serverTime}" } }) { msg ->
-                                    val timeLabel = remember(msg.serverTime) {
-                                        if (msg.serverTime > 0L) {
-                                            DateFormat.getTimeFormat(context).format(Date(msg.serverTime))
-                                        } else {
-                                            ""
-                                        }
-                                    }
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = "${msg.senderName}:",
-                                            color = if (msg.isHost) AccentPurple else AccentGreen,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Bold,
-                                        )
-                                        Text(
-                                            text = msg.text,
-                                            color = Color.White,
-                                            fontSize = 12.sp,
-                                            modifier = Modifier.weight(1f),
-                                        )
-                                        if (timeLabel.isNotEmpty()) {
-                                            Text(
-                                                text = timeLabel,
-                                                color = MutedText,
-                                                fontSize = 10.sp,
-                                            )
-                                        }
-                                    }
+                                    Text(
+                                        text = "Pop-up",
+                                        color = Color(0xFFDDD6FE),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
                                 }
                             }
                         }
+                        PartyChatMessagesList(
+                            messages = state.chatMessages,
+                            listState = chatListState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 90.dp, max = 180.dp),
+                        )
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -671,4 +689,206 @@ private fun sharePartyInvite(context: Context, code: String) {
         )
     }
     context.startActivity(Intent.createChooser(sendIntent, "Share Party Code"))
+}
+
+@Composable
+private fun PartyChatMessagesList(
+    messages: List<PartyChatMessage>,
+    listState: LazyListState,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    LazyColumn(
+        state = listState,
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (messages.isEmpty()) {
+            item {
+                Text(
+                    text = "No messages yet — say hi to the party!",
+                    color = MutedText,
+                    fontSize = 12.sp,
+                )
+            }
+        } else {
+            items(messages, key = { it.id.ifEmpty { "${it.senderId}-${it.serverTime}" } }) { msg ->
+                val timeLabel = remember(msg.serverTime) {
+                    if (msg.serverTime > 0L) {
+                        DateFormat.getTimeFormat(context).format(Date(msg.serverTime))
+                    } else {
+                        ""
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Text(
+                        text = "${msg.senderName}:",
+                        color = if (msg.isHost) AccentPurple else AccentGreen,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = msg.text,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (timeLabel.isNotEmpty()) {
+                        Text(
+                            text = timeLabel,
+                            color = MutedText,
+                            fontSize = 10.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun PartyFloatingChatPopup(
+    roomCode: String,
+    messages: List<PartyChatMessage>,
+    onSendChat: (String) -> Unit,
+    onExpandRoom: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var input by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(messages.size) {
+        if (messages.isNotEmpty()) {
+            listState.animateScrollToItem(messages.size - 1)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .width(284.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Color(0xB811101E))
+            .border(1.dp, AccentPurple.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {},
+            )
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "Chat · $roomCode",
+                color = Color(0xFFDDD6FE),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0x22FFFFFF))
+                        .clickable { onExpandRoom() }
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                ) {
+                    Text(
+                        text = "Room",
+                        color = Color.White,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x22FFFFFF))
+                        .clickable { onDismiss() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Close,
+                        contentDescription = "Close chat pop-up",
+                        tint = Color.White,
+                        modifier = Modifier.size(14.dp),
+                    )
+                }
+            }
+        }
+
+        PartyChatMessagesList(
+            messages = messages,
+            listState = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 52.dp, max = 124.dp),
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(Color(0x26FFFFFF))
+                .border(1.dp, Color(0x28FFFFFF), RoundedCornerShape(10.dp))
+                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (input.isEmpty()) {
+                    Text(
+                        text = "Message party…",
+                        color = MutedText,
+                        fontSize = 12.sp,
+                    )
+                }
+                BasicTextField(
+                    value = input,
+                    onValueChange = { input = it.take(400) },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 12.sp),
+                    cursorBrush = SolidColor(AccentPurple),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            val canSend = input.isNotBlank()
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (canSend) AccentPurple else Color(0x28FFFFFF))
+                    .clickable(enabled = canSend) {
+                        val cleaned = input.trim()
+                        if (cleaned.isNotEmpty()) {
+                            onSendChat(cleaned)
+                            input = ""
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.Send,
+                    contentDescription = "Send",
+                    tint = Color.White,
+                    modifier = Modifier.size(14.dp),
+                )
+            }
+        }
+    }
 }

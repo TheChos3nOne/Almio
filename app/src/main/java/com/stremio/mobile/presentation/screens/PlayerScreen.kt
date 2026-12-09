@@ -72,6 +72,7 @@ import com.stremio.mobile.core.theme.GlassSurface
 import com.stremio.mobile.core.theme.MutedText
 import com.stremio.mobile.data.model.LIQUID_GLASS_RECOMMENDED_GLOBAL_ALPHA
 import com.stremio.mobile.data.model.LiquidGlassTuning
+import com.stremio.mobile.partysync.PartyChatMessage
 import com.stremio.mobile.player.LanguageCatalog
 import com.stremio.mobile.player.PlayerResizeMode
 import com.stremio.mobile.player.PlayerRuntimeState
@@ -130,13 +131,24 @@ fun PlayerScreen(
     partyRoomCode: String? = null,
     partyUnreadCount: Int = 0,
     partyBannerText: String? = null,
+    partyChatMessages: List<PartyChatMessage> = emptyList(),
+    isPartyChatPopupOpen: Boolean = false,
     onOpenParty: () -> Unit = {},
+    onTogglePartyChatPopup: () -> Unit = {},
+    onClosePartyChatPopup: () -> Unit = {},
+    onSendPartyChat: (String) -> Unit = {},
     onUserPlayPause: (willPause: Boolean, positionMs: Long, speed: Float) -> Boolean = { _, _, _ -> true },
     onUserSeek: (positionMs: Long, speed: Float) -> Boolean = { _, _ -> true },
     onUserSpeed: (speed: Float, positionMs: Long) -> Boolean = { _, _ -> true },
     modifier: Modifier = Modifier,
 ) {
-    BackHandler(onBack = onBack)
+    BackHandler {
+        if (isPartyChatPopupOpen) {
+            onClosePartyChatPopup()
+        } else {
+            onBack()
+        }
+    }
 
     val runtimeStateHolder = player?.runtimeState?.collectAsState()
         ?: remember { mutableStateOf(PlayerRuntimeState()) }
@@ -559,6 +571,7 @@ fun PlayerScreen(
         volumeFraction = volumeFraction,
         partyRoomCode = partyRoomCode,
         partyUnreadCount = partyUnreadCount,
+        isPartyChatPopupOpen = isPartyChatPopupOpen,
     )
     val controlsActions = PlayerControlsActions(
         onBack = onBack,
@@ -629,6 +642,10 @@ fun PlayerScreen(
         onOpenParty = {
             showControls = false
             onOpenParty()
+        },
+        onTogglePartyChatPopup = {
+            showControls = false
+            onTogglePartyChatPopup()
         },
     )
 
@@ -949,6 +966,21 @@ fun PlayerScreen(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+        }
+
+        // Floating compact PartySync Chat Pop-up — translucent corner overlay that leaves the video visible
+        if (isPartyChatPopupOpen && !partyRoomCode.isNullOrBlank()) {
+            PartyFloatingChatPopup(
+                roomCode = partyRoomCode,
+                messages = partyChatMessages,
+                onSendChat = onSendPartyChat,
+                onExpandRoom = onOpenParty,
+                onDismiss = onClosePartyChatPopup,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 72.dp)
+                    .imePadding(),
+            )
         }
 
         // Next Episode Popup — shown near the end of an episode, independent of showControls, no animation

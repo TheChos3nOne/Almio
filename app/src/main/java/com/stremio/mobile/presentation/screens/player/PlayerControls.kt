@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.automirrored.outlined.VolumeDown
 import androidx.compose.material.icons.automirrored.outlined.VolumeMute
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
@@ -106,6 +107,7 @@ data class PlayerControlsState(
     val volumeFraction: Float,
     val partyRoomCode: String? = null,
     val partyUnreadCount: Int = 0,
+    val isPartyChatPopupOpen: Boolean = false,
 )
 
 class PlayerControlsActions(
@@ -121,6 +123,7 @@ class PlayerControlsActions(
     val onShowAudio: () -> Unit,
     val onToggleStats: () -> Unit,
     val onOpenParty: () -> Unit = {},
+    val onTogglePartyChatPopup: () -> Unit = {},
 )
 
 @Composable
@@ -190,9 +193,18 @@ fun ClassicPlayerControls(
 
                 Spacer(modifier = Modifier.width(8.dp))
 
+                if (!state.partyRoomCode.isNullOrBlank()) {
+                    PlayerPartyChatButton(
+                        active = state.isPartyChatPopupOpen,
+                        unreadCount = state.partyUnreadCount,
+                        onClick = actions.onTogglePartyChatPopup,
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                }
+
                 PlayerPartyButton(
                     roomCode = state.partyRoomCode,
-                    unreadCount = state.partyUnreadCount,
+                    unreadCount = 0,
                     onClick = actions.onOpenParty,
                 )
             }
@@ -590,9 +602,18 @@ private fun ModernTopPill(
                     .padding(horizontal = 8.dp),
             )
 
+            if (!state.partyRoomCode.isNullOrBlank()) {
+                PlayerPartyChatButton(
+                    active = state.isPartyChatPopupOpen,
+                    unreadCount = state.partyUnreadCount,
+                    onClick = actions.onTogglePartyChatPopup,
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+            }
+
             PlayerPartyButton(
                 roomCode = state.partyRoomCode,
-                unreadCount = state.partyUnreadCount,
+                unreadCount = 0,
                 onClick = actions.onOpenParty,
             )
 
@@ -734,6 +755,44 @@ private fun PlayerPartyButton(
                     .size(6.dp)
                     .clip(CircleShape)
                     .background(AccentPurple),
+            )
+        }
+    }
+}
+
+@Composable
+private fun PlayerPartyChatButton(
+    active: Boolean,
+    unreadCount: Int,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (active) AccentPurple.copy(alpha = 0.45f) else Color(0x33000000))
+            .border(
+                width = 1.dp,
+                color = if (active) AccentPurple.copy(alpha = 0.85f) else Color(0x33FFFFFF),
+                shape = RoundedCornerShape(999.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.Chat,
+            contentDescription = "Pop-up Chat",
+            tint = Color.White,
+            modifier = Modifier.size(15.dp),
+        )
+        if (unreadCount > 0) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFFF6C700)),
             )
         }
     }

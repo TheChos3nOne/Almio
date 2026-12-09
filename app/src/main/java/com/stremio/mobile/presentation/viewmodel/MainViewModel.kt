@@ -3241,6 +3241,12 @@ class MainViewModel(
 
     fun closePartySheet() = partySyncController.closeSheet()
 
+    fun openPartyChatPopup() = partySyncController.openChatPopup()
+
+    fun closePartyChatPopup() = partySyncController.closeChatPopup()
+
+    fun togglePartyChatPopup() = partySyncController.toggleChatPopup()
+
     fun createPartyRoom(name: String) = partySyncController.createRoom(name)
 
     fun joinPartyRoom(code: String, name: String) = partySyncController.joinRoom(code, name)
@@ -3250,6 +3256,8 @@ class MainViewModel(
     fun sendPartyChat(text: String) = partySyncController.sendChat(text)
 
     fun setPartyHostOnlyControl(enabled: Boolean) = partySyncController.setHostOnlyControl(enabled)
+
+    fun transferPartyHost(targetPeerId: String) = partySyncController.transferHost(targetPeerId)
 
     fun forcePartySync() = partySyncController.forceSyncFromHost()
 

@@ -73,6 +73,7 @@ data class PartyUiState(
     val chatMessages: List<PartyChatMessage> = emptyList(),
     val unreadChatCount: Int = 0,
     val isSheetOpen: Boolean = false,
+    val isChatPopupOpen: Boolean = false,
     val error: String? = null,
     val bannerNotice: String? = null,
     val activeSyncModeLabel: String? = null,

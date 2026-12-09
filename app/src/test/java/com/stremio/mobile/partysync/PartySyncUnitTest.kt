@@ -212,4 +212,12 @@ class PartySyncUnitTest {
         assertEquals("Return to Stream", PartySyncController.guestSyncActionLabel(isPlayerOpen = false, hasMedia = true))
         assertEquals("Sync to Host", PartySyncController.guestSyncActionLabel(isPlayerOpen = true, hasMedia = true))
     }
+
+    @Test
+    fun reconcilesSelfEchoOnlyWhenNoOpsPendingAndPlayStateDiverges() {
+        assertFalse(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = true, localPlaying = true, remotePlaying = false))
+        assertFalse(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = false, remotePlaying = false))
+        assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = true, remotePlaying = false))
+        assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = false, remotePlaying = true))
+    }
 }

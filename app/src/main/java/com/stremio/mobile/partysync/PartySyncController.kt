@@ -66,6 +66,8 @@ class PartySyncController(
     private var pausedPositionMs = 0L
     private var activeNudgeRate: Float? = null
     private var lastHardSeekAtMs = 0L
+    private var startupGraceAppliedKey: String? = null
+    private var prevIsHost = false
 
     init {
         scope.launch {
@@ -96,20 +98,25 @@ class PartySyncController(
 
                     is PartyClientEvent.ChatReceived -> {
                         val isFromOther = event.message.senderId != client.clientId
-                        val isUnread = !_uiState.value.isSheetOpen && isFromOther
+                        val isChatVisible = _uiState.value.isSheetOpen || _uiState.value.isChatPopupOpen
+                        val isUnread = !isChatVisible && isFromOther
                         _uiState.update { state ->
                             state.copy(
                                 chatMessages = (state.chatMessages + event.message).takeLast(100),
                                 unreadChatCount = if (isUnread) state.unreadChatCount + 1 else state.unreadChatCount,
                             )
                         }
-                        if (!_uiState.value.isSheetOpen && (isFromOther || isPlayerOpen)) {
+                        if (!isChatVisible && (isFromOther || isPlayerOpen)) {
                             showBanner("${event.message.senderName}: ${event.message.text}", 4000L)
                         }
                     }
 
                     is PartyClientEvent.RoomChanged -> {
                         onRoomChanged(event)
+                    }
+
+                    is PartyClientEvent.RoomJoined -> {
+                        onRoomJoined(event.room)
                     }
 
                     is PartyClientEvent.SyncTick -> {
@@ -135,11 +142,32 @@ class PartySyncController(
     fun canControlPlayback(): Boolean = !_uiState.value.isGuestLocked
 
     fun openSheet() {
-        _uiState.update { it.copy(isSheetOpen = true, unreadChatCount = 0) }
+        _uiState.update { it.copy(isSheetOpen = true, isChatPopupOpen = false, unreadChatCount = 0) }
     }
 
     fun closeSheet() {
         _uiState.update { it.copy(isSheetOpen = false) }
+    }
+
+    fun openChatPopup() {
+        if (!isInRoom()) return
+        _uiState.update { it.copy(isChatPopupOpen = true, isSheetOpen = false, unreadChatCount = 0) }
+    }
+
+    fun closeChatPopup() {
+        _uiState.update { it.copy(isChatPopupOpen = false) }
+    }
+
+    fun toggleChatPopup() {
+        if (!isInRoom()) return
+        _uiState.update { state ->
+            val next = !state.isChatPopupOpen
+            state.copy(
+                isChatPopupOpen = next,
+                isSheetOpen = if (next) false else state.isSheetOpen,
+                unreadChatCount = if (next) 0 else state.unreadChatCount,
+            )
+        }
     }
 
     fun updateDisplayName(name: String) {
@@ -196,6 +224,11 @@ class PartySyncController(
         client.setHostOnlyControl(enabled)
     }
 
+    fun transferHost(targetPeerId: String) {
+        if (!isHostInRoom()) return
+        client.transferHost(targetPeerId)
+    }
+
     fun forceSyncFromHost() {
         val room = client.room ?: return
         if (!room.isHost) return
@@ -248,6 +281,7 @@ class PartySyncController(
         lastAppliedSeq = null
         lastSentBufferState = null
         initialPlayAdoptedKey = null
+        startupGraceAppliedKey = null
         activeNudgeRate = null
         lastHardSeekAtMs = 0L
 
@@ -262,7 +296,7 @@ class PartySyncController(
                     client.sendMediaClear()
                 }
             }
-            _uiState.update { it.copy(activeSyncModeLabel = null) }
+            _uiState.update { it.copy(activeSyncModeLabel = null, isChatPopupOpen = false) }
             return
         }
 
@@ -408,6 +442,7 @@ class PartySyncController(
                     error = null,
                     chatMessages = emptyList(),
                     unreadChatCount = 0,
+                    isChatPopupOpen = false,
                     activeSyncModeLabel = null,
                 )
             } else {
@@ -468,7 +503,25 @@ class PartySyncController(
         }
 
         if (isPlayerOpen) {
+            val flippedHostToGuest = prevIsHost && !nextRoom.isHost
+            if (flippedHostToGuest) {
+                lastAppliedSeq = null
+            }
+            prevIsHost = nextRoom.isHost
             onRoomStateForPlayer(nextRoom, isInitial = lastAppliedSeq == null)
+        } else {
+            prevIsHost = nextRoom.isHost
+        }
+    }
+
+    private fun onRoomJoined(joinedRoom: PartyRoomState) {
+        lastAppliedSeq = null
+        prevIsHost = joinedRoom.isHost
+        if (!isPlayerOpen) return
+        val runtime = playbackManager.getPlayer()?.runtimeState?.value
+        val remotePlaying = joinedRoom.playback.status == "playing"
+        if (!joinedRoom.isHost || (runtime != null && runtime.isPlaying != remotePlaying)) {
+            applyRemotePlayback(joinedRoom.playback, isHardSync = !joinedRoom.isHost)
         }
     }
 
@@ -486,10 +539,23 @@ class PartySyncController(
             kind != "force_sync" &&
             kind != "buffer_ready"
         ) {
+            val runtime = playbackManager.getPlayer()?.runtimeState?.value
+            val remotePlaying = room.playback.status == "playing"
+            if (runtime != null &&
+                shouldReconcileSelfEcho(
+                    hasPendingOps = client.hasPendingPlaybackOps(),
+                    localPlaying = runtime.isPlaying,
+                    remotePlaying = remotePlaying,
+                )
+            ) {
+                applyRemotePlayback(room.playback, isHardSync = false)
+            }
             return
         }
 
-        if (isInitial && !room.isHost) {
+        val graceKey = "${room.code}:${room.media?.identityKey().orEmpty()}"
+        if (isInitial && !room.isHost && startupGraceAppliedKey != graceKey) {
+            startupGraceAppliedKey = graceKey
             guestStartupGuardUntilMs = System.currentTimeMillis() + GUEST_STARTUP_GRACE_MS
             suppressOutgoingUntilMs = maxOf(suppressOutgoingUntilMs, guestStartupGuardUntilMs)
             applyRemotePlayback(room.playback, isHardSync = true)
@@ -663,6 +729,8 @@ class PartySyncController(
         initialPlayAdoptedKey = null
         activeNudgeRate = null
         lastHardSeekAtMs = 0L
+        startupGraceAppliedKey = null
+        prevIsHost = false
     }
 
     private fun showBanner(text: String, timeoutMs: Long) {
@@ -823,5 +891,11 @@ class PartySyncController(
             isPlayerOpen -> "Sync to Host"
             else -> "Return to Stream"
         }
+
+        internal fun shouldReconcileSelfEcho(
+            hasPendingOps: Boolean,
+            localPlaying: Boolean,
+            remotePlaying: Boolean,
+        ): Boolean = !hasPendingOps && localPlaying != remotePlaying
     }
 }
