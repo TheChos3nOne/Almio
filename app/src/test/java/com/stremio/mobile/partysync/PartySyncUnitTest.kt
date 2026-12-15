@@ -220,4 +220,72 @@ class PartySyncUnitTest {
         assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = true, remotePlaying = false))
         assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = false, remotePlaying = true))
     }
+
+    @Test
+    fun computesRttScaledSyncThresholdsAndPendingOpTimeout() {
+        val base = PartySyncController.computeAdaptiveThresholds(null)
+        assertEquals(1000L, base.hardSeekDriftMs)
+        assertEquals(150L, base.softRateDriftMs)
+        assertEquals(4000L, base.hardSeekCooldownMs)
+        assertEquals(450L, base.bufferDebounceMs)
+
+        val normal = PartySyncController.computeAdaptiveThresholds(120L)
+        assertEquals(base, normal)
+
+        val high = PartySyncController.computeAdaptiveThresholds(700L)
+        assertEquals(1750L, high.hardSeekDriftMs)
+        assertEquals(400L, high.softRateDriftMs)
+        assertEquals(5500L, high.hardSeekCooldownMs)
+        assertEquals(950L, high.bufferDebounceMs)
+
+        val capped = PartySyncController.computeAdaptiveThresholds(3000L)
+        assertEquals(3000L, capped.hardSeekDriftMs)
+        assertEquals(600L, capped.softRateDriftMs)
+        assertEquals(10_000L, capped.hardSeekCooldownMs)
+        assertEquals(1500L, capped.bufferDebounceMs)
+
+        assertNull(PartySyncController.computeDriftSpeed(isHost = false, baseRate = 1.0f, diffMs = 350L, softDriftMs = 400L))
+        assertEquals(1.05f, PartySyncController.computeDriftSpeed(isHost = false, baseRate = 1.0f, diffMs = 450L, softDriftMs = 400L)!!, 0.001f)
+
+        assertEquals(2500L, PartySyncClient.pendingOpTimeoutMs(50L))
+        assertEquals(3300L, PartySyncClient.pendingOpTimeoutMs(700L))
+        assertEquals(8000L, PartySyncClient.pendingOpTimeoutMs(3000L))
+    }
+
+    @Test
+    fun clockOffsetFilteringIgnoresJitterSpikesAndTracksLowestRtt() {
+        val samples = mutableListOf<PartySyncClient.ClockSample>()
+
+        val first = PartySyncClient.updateClockOffset(
+            samples = samples,
+            currentOffsetMs = 0L,
+            hasClockSample = false,
+            sampleRttMs = 80L,
+            sampleOffsetMs = 1000L,
+            nowMs = 1_000L,
+        )
+        assertEquals(1000L, first)
+
+        // 1200ms jitter spike must not alter offset
+        val afterSpike = PartySyncClient.updateClockOffset(
+            samples = samples,
+            currentOffsetMs = first,
+            hasClockSample = true,
+            sampleRttMs = 1200L,
+            sampleOffsetMs = 5000L,
+            nowMs = 2_000L,
+        )
+        assertEquals(1000L, afterSpike)
+
+        // New lowest RTT (50ms) blends 50/50 toward new best offset (1040 -> 1020)
+        val improved = PartySyncClient.updateClockOffset(
+            samples = samples,
+            currentOffsetMs = afterSpike,
+            hasClockSample = true,
+            sampleRttMs = 50L,
+            sampleOffsetMs = 1040L,
+            nowMs = 3_000L,
+        )
+        assertEquals(1020L, improved)
+    }
 }

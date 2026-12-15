@@ -616,7 +616,7 @@ class PartySyncController(
         if (shouldBuffer) {
             if (lastSentBufferState != true && bufferDebounceJob?.isActive != true) {
                 bufferDebounceJob = scope.launch {
-                    delay(BUFFER_TRUE_DEBOUNCE_MS)
+                    delay(computeAdaptiveThresholds(client.rttMs).bufferDebounceMs)
                     val latest = playbackManager.getPlayer()?.runtimeState?.value
                     val latestRoom = client.room
                     val stillShouldBuffer = latestRoom != null && shouldReportBuffering(
@@ -670,15 +670,22 @@ class PartySyncController(
         suppressOutgoingUntilMs = System.currentTimeMillis() + if (isHardSync) HARD_SEEK_SUPPRESS_MS else SUPPRESS_OUTGOING_MS
 
         if (shouldPlay) {
-            val hardThreshold = if (isHardSync) 250L else HARD_SEEK_DRIFT_MS
+            val thresholds = computeAdaptiveThresholds(client.rttMs)
+            val hardThreshold = if (isHardSync) 250L else thresholds.hardSeekDriftMs
             val isHost = client.room?.isHost == true
-            val driftSpeed = computeDriftSpeed(isHost = isHost, baseRate = baseRate, diffMs = diffMs)
+            val driftSpeed = computeDriftSpeed(
+                isHost = isHost,
+                baseRate = baseRate,
+                diffMs = diffMs,
+                softDriftMs = thresholds.softRateDriftMs,
+            )
             val nowMs = System.currentTimeMillis()
             if (absDiffMs > hardThreshold &&
                 shouldAllowHardSeek(
                     isExplicitSync = isHardSync,
                     nowMs = nowMs,
                     lastHardSeekAtMs = lastHardSeekAtMs,
+                    cooldownMs = thresholds.hardSeekCooldownMs,
                 )
             ) {
                 lastHardSeekAtMs = nowMs
@@ -837,14 +844,33 @@ class PartySyncController(
             "media_cleared",
         )
 
+        internal data class AdaptiveSyncThresholds(
+            val hardSeekDriftMs: Long,
+            val softRateDriftMs: Long,
+            val hardSeekCooldownMs: Long,
+            val bufferDebounceMs: Long,
+        )
+
+        internal fun computeAdaptiveThresholds(rttMs: Long?): AdaptiveSyncThresholds {
+            val safeRtt = (rttMs ?: 0L).coerceIn(0L, 3000L)
+            val extraOneWay = (safeRtt / 2L - 100L).coerceAtLeast(0L)
+            return AdaptiveSyncThresholds(
+                hardSeekDriftMs = (HARD_SEEK_DRIFT_MS + extraOneWay * 3L).coerceAtMost(3000L),
+                softRateDriftMs = (SOFT_RATE_DRIFT_MS + extraOneWay).coerceAtMost(600L),
+                hardSeekCooldownMs = (SYNC_TICK_HARD_SEEK_COOLDOWN_MS + extraOneWay * 6L).coerceAtMost(10_000L),
+                bufferDebounceMs = (BUFFER_TRUE_DEBOUNCE_MS + extraOneWay * 2L).coerceAtMost(1500L),
+            )
+        }
+
         internal fun computeDriftSpeed(
             isHost: Boolean,
             baseRate: Float,
             diffMs: Long,
+            softDriftMs: Long = SOFT_RATE_DRIFT_MS,
         ): Float? {
             if (isHost) return null
-            // Only speed up when slightly behind (diffMs > SOFT_RATE_DRIFT_MS); never slow down below baseRate
-            if (diffMs <= SOFT_RATE_DRIFT_MS) return null
+            // Only speed up when slightly behind (diffMs > softDriftMs); never slow down below baseRate
+            if (diffMs <= softDriftMs) return null
             return (baseRate + 0.05f).coerceIn(baseRate, 4.0f)
         }
 

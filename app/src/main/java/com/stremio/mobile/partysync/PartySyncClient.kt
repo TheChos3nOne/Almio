@@ -101,6 +101,9 @@ class PartySyncClient(context: Context) {
     private var pendingPlaybackOps = 0
     @Volatile
     private var pendingOpExpiresAtMs = 0L
+    private val clockSamples = mutableListOf<ClockSample>()
+    @Volatile
+    private var hasClockSample = false
 
     fun updateServerUrl(rawUrl: String): String {
         val normalized = normalizeServerUrl(rawUrl)
@@ -136,7 +139,7 @@ class PartySyncClient(context: Context) {
 
     private fun markPendingPlaybackOp() {
         pendingPlaybackOps += 1
-        pendingOpExpiresAtMs = System.currentTimeMillis() + PENDING_OP_TIMEOUT_MS
+        pendingOpExpiresAtMs = System.currentTimeMillis() + pendingOpTimeoutMs(rttMs)
     }
 
     private fun clearPendingPlaybackOps() {
@@ -191,6 +194,10 @@ class PartySyncClient(context: Context) {
         wantedCreate = false
         reconnectAttempts = 0
         clearPendingPlaybackOps()
+        synchronized(clockSamples) {
+            clockSamples.clear()
+            hasClockSample = false
+        }
         reconnectJob?.cancel()
         reconnectJob = null
         pingJob?.cancel()
@@ -409,12 +416,20 @@ class PartySyncClient(context: Context) {
                 val sampleRtt = (now - sentAt).coerceIn(0L, 10_000L)
                 val sampleOffset = (serverTime + sampleRtt / 2L) - now
                 rttMs = rttMs?.let { prev -> ((prev * 0.6) + (sampleRtt * 0.4)).roundToLong() } ?: sampleRtt
-                clockOffsetMs = if (clockOffsetMs == 0L) {
-                    sampleOffset
-                } else {
-                    ((clockOffsetMs * 0.7) + (sampleOffset * 0.3)).roundToLong()
+                val nextOffset = synchronized(clockSamples) {
+                    val updated = updateClockOffset(
+                        samples = clockSamples,
+                        currentOffsetMs = clockOffsetMs,
+                        hasClockSample = hasClockSample,
+                        sampleRttMs = sampleRtt,
+                        sampleOffsetMs = sampleOffset,
+                        nowMs = now,
+                    )
+                    hasClockSample = true
+                    updated
                 }
-                _events.tryEmit(PartyClientEvent.ClockSync(rttMs ?: sampleRtt, clockOffsetMs))
+                clockOffsetMs = nextOffset
+                _events.tryEmit(PartyClientEvent.ClockSync(rttMs ?: sampleRtt, nextOffset))
             }
 
             "room_created", "room_joined", "room_state" -> {
@@ -632,13 +647,56 @@ class PartySyncClient(context: Context) {
         return android.os.Build.MODEL?.takeIf { it.isNotBlank() }?.take(24) ?: "Mobile Viewer"
     }
 
+    internal data class ClockSample(
+        val rttMs: Long,
+        val offsetMs: Long,
+        val timestampMs: Long,
+    )
+
     companion object {
         private const val PREFS_NAME = "almio_partysync_prefs"
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_DISPLAY_NAME = "display_name"
         private const val PENDING_OP_TIMEOUT_MS = 2500L
+        private const val CLOCK_SAMPLE_MAX_AGE_MS = 120_000L
+        private const val CLOCK_SAMPLE_WINDOW = 8
         private val RECONNECT_DELAYS_MS = longArrayOf(600L, 1500L, 2500L)
         private val PLAYBACK_OP_KINDS = setOf("play", "pause", "seek", "rate")
+
+        internal fun pendingOpTimeoutMs(rttMs: Long?): Long {
+            val safe = (rttMs ?: 0L).coerceIn(0L, 3000L)
+            return (safe * 3L + 1200L).coerceIn(PENDING_OP_TIMEOUT_MS, 8000L)
+        }
+
+        internal fun updateClockOffset(
+            samples: MutableList<ClockSample>,
+            currentOffsetMs: Long,
+            hasClockSample: Boolean,
+            sampleRttMs: Long,
+            sampleOffsetMs: Long,
+            nowMs: Long,
+        ): Long {
+            samples.removeAll { (nowMs - it.timestampMs) > CLOCK_SAMPLE_MAX_AGE_MS }
+            val prevBestRtt = samples.minOfOrNull { it.rttMs } ?: Long.MAX_VALUE
+            samples.add(ClockSample(sampleRttMs, sampleOffsetMs, nowMs))
+            while (samples.size > CLOCK_SAMPLE_WINDOW) {
+                samples.removeAt(0)
+            }
+            val best = samples.minWith(
+                compareBy<ClockSample> { it.rttMs }.thenByDescending { it.timestampMs },
+            )
+            if (!hasClockSample) {
+                return best.offsetMs
+            }
+            if (sampleRttMs > (best.rttMs * 1.35).toLong() + 40L) {
+                return currentOffsetMs
+            }
+            return if (sampleRttMs <= prevBestRtt) {
+                (currentOffsetMs * 0.5 + best.offsetMs * 0.5).roundToLong()
+            } else {
+                (currentOffsetMs * 0.75 + best.offsetMs * 0.25).roundToLong()
+            }
+        }
 
         fun normalizeRoomCode(raw: String): String {
             return raw.uppercase().replace(Regex("[^2-9A-Z]"), "").take(6)
