@@ -112,4 +112,16 @@ class TorrentStreamResolutionTest {
         assertEquals(20_000L, StremioCore.sanitizeBtTimeoutMs(20L, 20_000L))
         assertEquals(15_000L, StremioCore.sanitizeBtTimeoutMs(15_000L, 10_000L))
     }
+
+    @Test
+    fun `default public trackers populate torrent stream url when stream has no announce list`() {
+        assertTrue(StremioCore.DEFAULT_PUBLIC_TRACKERS.isNotEmpty())
+        val url = StremioCore.buildTorrentStreamUrl(
+            baseUrl = "http://127.0.0.1:11470",
+            infoHash = "abcdef0123456789abcdef0123456789abcdef01",
+            fileIndex = 0,
+            announce = StremioCore.DEFAULT_PUBLIC_TRACKERS,
+        )
+        assertTrue(url.contains("tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"))
+    }
 }

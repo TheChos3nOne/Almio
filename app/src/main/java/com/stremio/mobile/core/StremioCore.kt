@@ -697,6 +697,16 @@ class StremioCore(context: Context) {
         const val STREAMING_SERVER_AUTO_FILE_INDEX = -1
         private const val DEVICE_NAME = "android"
         private val GUESSED_FILE_IDX_REGEX = Regex(""""guessedFileIdx"\s*:\s*(\d+)""")
+        val DEFAULT_PUBLIC_TRACKERS: List<String> = listOf(
+            "udp://tracker.opentrackr.org:1337/announce",
+            "udp://open.stealth.si:80/announce",
+            "udp://tracker.torrent.eu.org:451/announce",
+            "udp://open.demonii.com:1337/announce",
+            "udp://exodus.desync.com:6969/announce",
+            "udp://tracker.openbittorrent.com:6969/announce",
+            "udp://explodie.org:6969/announce",
+            "https://tracker.tamersunion.org:443/announce",
+        )
 
         private fun encodeQueryComponent(value: String): String =
             URLEncoder.encode(value, "UTF-8").replace("+", "%20")

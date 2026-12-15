@@ -561,20 +561,14 @@ class PartySyncController(
             applyRemotePlayback(room.playback, isHardSync = true)
             postLoadAlignJob?.cancel()
             postLoadAlignJob = scope.launch {
-                delay(1500L)
-                val buffering1 = lastSentBufferState == true ||
-                    playbackManager.getPlayer()?.runtimeState?.value?.isBuffering == true
-                if (!buffering1) {
-                    client.room?.takeIf { !it.isHost }?.let { refreshed ->
+                val deadlineMs = System.currentTimeMillis() + 20_000L
+                while (isPlayerOpen && System.currentTimeMillis() < deadlineMs) {
+                    delay(400L)
+                    val rt = playbackManager.getPlayer()?.runtimeState?.value
+                    if (rt != null && rt.durationMs > 0L && !rt.isBuffering && lastSentBufferState != true) {
+                        val refreshed = client.room?.takeIf { !it.isHost } ?: break
                         applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
-                    }
-                }
-                delay(2000L)
-                val buffering2 = lastSentBufferState == true ||
-                    playbackManager.getPlayer()?.runtimeState?.value?.isBuffering == true
-                if (!buffering2) {
-                    client.room?.takeIf { !it.isHost }?.let { refreshed ->
-                        applyRemotePlayback(refreshed.playback, isHardSync = refreshed.playback.status != "playing")
+                        break
                     }
                 }
             }
@@ -666,6 +660,7 @@ class PartySyncController(
         )
         val diffMs = targetPosMs - runtime.positionMs
         val absDiffMs = abs(diffMs)
+        val mediaLoaded = !shouldDeferSeekUntilLoaded(runtime.durationMs)
 
         suppressOutgoingUntilMs = System.currentTimeMillis() + if (isHardSync) HARD_SEEK_SUPPRESS_MS else SUPPRESS_OUTGOING_MS
 
@@ -680,7 +675,8 @@ class PartySyncController(
                 softDriftMs = thresholds.softRateDriftMs,
             )
             val nowMs = System.currentTimeMillis()
-            if (absDiffMs > hardThreshold &&
+            if (mediaLoaded &&
+                absDiffMs > hardThreshold &&
                 shouldAllowHardSeek(
                     isExplicitSync = isHardSync,
                     nowMs = nowMs,
@@ -694,7 +690,7 @@ class PartySyncController(
                     activeNudgeRate = null
                     player.setPlaybackSpeed(baseRate)
                 }
-            } else if (driftSpeed != null) {
+            } else if (mediaLoaded && driftSpeed != null) {
                 if (abs(runtime.speed - driftSpeed) > 0.01f) {
                     activeNudgeRate = driftSpeed
                     player.setPlaybackSpeed(driftSpeed)
@@ -713,7 +709,7 @@ class PartySyncController(
             }
             pausedPositionMs = playback.positionMs
             val pauseThreshold = if (isHardSync) 100L else PAUSE_ALIGN_DIFF_MS
-            if (abs(playback.positionMs - runtime.positionMs) > pauseThreshold) {
+            if (mediaLoaded && abs(playback.positionMs - runtime.positionMs) > pauseThreshold) {
                 lastHardSeekAtMs = System.currentTimeMillis()
                 player.seekToExact(playback.positionMs)
             }
@@ -923,5 +919,7 @@ class PartySyncController(
             localPlaying: Boolean,
             remotePlaying: Boolean,
         ): Boolean = !hasPendingOps && localPlaying != remotePlaying
+
+        internal fun shouldDeferSeekUntilLoaded(durationMs: Long): Boolean = durationMs <= 0L
     }
 }

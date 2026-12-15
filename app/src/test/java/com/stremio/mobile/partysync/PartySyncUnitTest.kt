@@ -288,4 +288,11 @@ class PartySyncUnitTest {
         )
         assertEquals(1020L, improved)
     }
+
+    @Test
+    fun defersSeekUntilMediaDurationIsKnown() {
+        assertTrue(PartySyncController.shouldDeferSeekUntilLoaded(0L))
+        assertTrue(PartySyncController.shouldDeferSeekUntilLoaded(-1L))
+        assertFalse(PartySyncController.shouldDeferSeekUntilLoaded(120_000L))
+    }
 }

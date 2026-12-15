@@ -208,6 +208,15 @@ class MpvStreamPlayer(
     }
 
     override fun selectSubtitleTrack(id: String) {
+        if (id.startsWith(EXTERNAL_SUB_PREFIX)) {
+            val externalId = id.removePrefix(EXTERNAL_SUB_PREFIX)
+            val sub = currentSubtitles.firstOrNull { it.id == externalId } ?: return
+            if (initialized && addedSubtitleIds.add(sub.id)) {
+                runMpvSubAdd(sub, select = true)
+            }
+            publishState()
+            return
+        }
         val parsed = MpvTrackId.parse(id) ?: return
         if (parsed.kind != "sub" || !initialized) return
         MPVLib.setPropertyInt("sid", parsed.mpvId)
@@ -231,6 +240,7 @@ class MpvStreamPlayer(
         if (unique.size == currentSubtitles.size) return
         currentSubtitles = unique
         if (fileLoaded) addMissingExternalSubtitles()
+        publishState()
     }
 
     override fun addLocalSubtitle(track: ExternalSubtitle) {
@@ -278,26 +288,33 @@ class MpvStreamPlayer(
     private fun addMissingExternalSubtitles() {
         if (!initialized) return
         currentSubtitles.forEach { subtitle ->
+            // Only eagerly load local subtitle files on startup; remote addon subtitles are
+            // exposed in subtitleTracks and fetched via sub-add on demand when selected.
+            if (!subtitle.local) return@forEach
             if (!addedSubtitleIds.add(subtitle.id)) return@forEach
-            val baseLabel = subtitle.label ?: subtitle.lang
-            val label = if (subtitle.source != null) "$baseLabel (${subtitle.source})" else baseLabel
             val select = currentPreferredSubtitleLang != null &&
                 LanguageCatalog.matches(subtitle.lang, currentPreferredSubtitleLang)
-            val subPath = if (subtitle.url.startsWith("file://", ignoreCase = true)) {
-                Uri.parse(subtitle.url).path ?: subtitle.url
-            } else {
-                subtitle.url
-            }
-            MPVLib.command(
-                arrayOf(
-                    "sub-add",
-                    subPath,
-                    if (select || subtitle.local) "select" else "auto",
-                    label,
-                    subtitle.lang,
-                )
-            )
+            runMpvSubAdd(subtitle, select = select || subtitle.local)
         }
+    }
+
+    private fun runMpvSubAdd(subtitle: ExternalSubtitle, select: Boolean) {
+        val baseLabel = subtitle.label?.takeIf { it.isNotBlank() } ?: subtitle.lang
+        val label = if (subtitle.source != null) "$baseLabel (${subtitle.source})" else baseLabel
+        val subPath = if (subtitle.url.startsWith("file://", ignoreCase = true)) {
+            Uri.parse(subtitle.url).path ?: subtitle.url
+        } else {
+            subtitle.url
+        }
+        MPVLib.command(
+            arrayOf(
+                "sub-add",
+                subPath,
+                if (select) "select" else "auto",
+                label,
+                subtitle.lang,
+            )
+        )
     }
 
     private fun applyResizeMode() {
@@ -339,7 +356,29 @@ class MpvStreamPlayer(
         val buffering = runCatching { MPVLib.getPropertyBoolean("paused-for-cache") }.getOrNull() ?: false
         val speed = (runCatching { MPVLib.getPropertyDouble("speed") }.getOrNull() ?: 1.0).toFloat()
         val (audioTracks, parsedSubtitleTracks) = MpvTrackParser.parse(propertyReader)
-        val subtitleTracks = parsedSubtitleTracks.map { enrichSubtitleTrack(it) }
+        val loadedSubtitles = parsedSubtitleTracks.map { enrichSubtitleTrack(it) }
+        val unloadedExternalSubtitles = currentSubtitles
+            .filter { it.id !in addedSubtitleIds }
+            .map { sub ->
+                val base = sub.label?.takeIf { it.isNotBlank() } ?: sub.lang.uppercase()
+                val label = if (sub.source != null) "$base (${sub.source})" else base
+                PlayerTrackOption(
+                    id = "$EXTERNAL_SUB_PREFIX${sub.id}",
+                    type = PlayerTrackType.SUBTITLE,
+                    label = label,
+                    language = sub.lang,
+                    selected = false,
+                    languageCode = LanguageCatalog.toCode(sub.lang),
+                    origin = sub.origin,
+                    url = sub.url,
+                    fallbackUrl = sub.fallbackUrl,
+                    addonSubtitleId = sub.addonSubtitleId,
+                    embedded = false,
+                    local = sub.local,
+                    exclusive = sub.exclusive,
+                )
+            }
+        val subtitleTracks = loadedSubtitles + unloadedExternalSubtitles
         val sid = runCatching { MPVLib.getPropertyString("sid") }.getOrNull()
 
         val width = runCatching { MPVLib.getPropertyInt("width") }.getOrNull() ?: 0
@@ -421,8 +460,14 @@ class MpvStreamPlayer(
             MPVLib.setOptionString("tls-verify", "yes")
             MPVLib.setOptionString("tls-ca-file", "${context.filesDir.absolutePath}/cacert.pem")
             MPVLib.setOptionString("input-default-bindings", "yes")
-            MPVLib.setOptionString("demuxer-max-bytes", "${64 * 1024 * 1024}")
-            MPVLib.setOptionString("demuxer-max-back-bytes", "${64 * 1024 * 1024}")
+            MPVLib.setOptionString(
+                "stream-lavf-o",
+                "reconnect=1,reconnect_on_network_error=1,reconnect_on_http_error=%23%408,429,500,502,503,504,reconnect_delay_max=15",
+            )
+            MPVLib.setOptionString("cache", "yes")
+            MPVLib.setOptionString("demuxer-readahead-secs", "60")
+            MPVLib.setOptionString("demuxer-max-bytes", "${96 * 1024 * 1024}")
+            MPVLib.setOptionString("demuxer-max-back-bytes", "${32 * 1024 * 1024}")
         }
 
         override fun postInitOptions() {
@@ -450,6 +495,9 @@ class MpvStreamPlayer(
             onSurfaceDestroyed()
             super.surfaceDestroyed(holder)
         }
+    }
+    companion object {
+        private const val EXTERNAL_SUB_PREFIX = "ext:"
     }
 }
 

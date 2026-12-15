@@ -451,9 +451,15 @@ class MainViewModel(
 
     private suspend fun startServerInternal() {
         lastServerActivityMs = System.currentTimeMillis()
+        val wasAlreadyReady = serverController.state.value is StreamingServerState.Ready
         serverController.start()
         when (val state = serverController.state.value) {
-            is StreamingServerState.Ready -> core.reloadStreamingServer()
+            is StreamingServerState.Ready -> {
+                val settingsReady = core.getStreamingServer().settings.content is com.stremio.core.models.LoadableSettings.Content.Ready
+                if (!wasAlreadyReady || !settingsReady) {
+                    core.reloadStreamingServer()
+                }
+            }
             is StreamingServerState.Failed -> error(state.message)
             StreamingServerState.Starting -> error("Streaming server is still starting")
             StreamingServerState.Stopped -> error("Streaming server did not start")
@@ -3332,13 +3338,33 @@ class MainViewModel(
                 runCatching { startServerInternal() }
                 val baseUrl = (serverController.state.value as? StreamingServerState.Ready)?.baseUrl?.trimEnd('/')
                 if (!baseUrl.isNullOrBlank()) {
-                    val fileIdx = media.fileIdx ?: StremioCore.STREAMING_SERVER_AUTO_FILE_INDEX
-                    val torrentUrl = TorrentDownloadEngine.buildSelectiveTorrentDownloadUrl(
+                    val matchingAddonTrackers = streams.value.streams
+                        .asSequence()
+                        .mapNotNull { it.core.stream.source as? com.stremio.core.types.resource.Stream.Source.Tramvai }
+                        .filter { it.value.infoHash.equals(media.streamHash, ignoreCase = true) }
+                        .flatMap { it.value.announce.asSequence() }
+                        .toList()
+                    val guestTrackers = (matchingAddonTrackers + StremioCore.DEFAULT_PUBLIC_TRACKERS).distinct()
+                    val fileFilters = listOfNotNull(media.fileName?.takeIf { it.isNotBlank() })
+                    val guestTorrent = com.stremio.core.types.resource.Stream.Tramvai(
+                        infoHash = media.streamHash,
+                        fileIdx = media.fileIdx,
+                        announce = guestTrackers,
+                        fileMustInclude = fileFilters,
+                    )
+                    val guessedIdx = StremioCore.createTorrentOnServer(
+                        baseUrl = baseUrl,
+                        torrent = guestTorrent,
+                        connectTimeoutMs = 3_000,
+                        readTimeoutMs = 5_000,
+                    )
+                    val fileIdx = media.fileIdx ?: guessedIdx ?: StremioCore.STREAMING_SERVER_AUTO_FILE_INDEX
+                    val torrentUrl = StremioCore.buildTorrentStreamUrl(
                         baseUrl = baseUrl,
                         infoHash = media.streamHash,
                         fileIndex = fileIdx,
-                        trackers = emptyList(),
-                        fileMustInclude = emptyList(),
+                        announce = guestTrackers,
+                        fileMustInclude = fileFilters,
                     )
                     val loaded = playbackRepository.loadDirectUri(
                         uri = Uri.parse(torrentUrl),

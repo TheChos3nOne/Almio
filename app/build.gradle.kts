@@ -55,8 +55,8 @@ android {
         applicationId = "com.almio.mobile"
         minSdk = 24
         targetSdk = 37
-        versionCode = stringPropertyOrEnv("VERSION_CODE")?.toIntOrNull() ?: 10
-        versionName = stringPropertyOrEnv("VERSION_NAME") ?: "1.1.8"
+        versionCode = stringPropertyOrEnv("VERSION_CODE")?.toIntOrNull() ?: 11
+        versionName = stringPropertyOrEnv("VERSION_NAME") ?: "1.1.9"
         ndk {
             abiFilters.addAll(supportedAbis)
         }
@@ -140,6 +140,7 @@ dependencies {
     implementation(files("libs/rustls-platform-verifier-0.1.1.aar"))
 
     implementation("androidx.media3:media3-exoplayer:1.10.1")
+    implementation("androidx.media3:media3-datasource-okhttp:1.10.1")
     implementation("androidx.media3:media3-ui:1.10.1")
     implementation("androidx.media3:media3-session:1.10.1")
     implementation(project(":mpv-android-lib"))
