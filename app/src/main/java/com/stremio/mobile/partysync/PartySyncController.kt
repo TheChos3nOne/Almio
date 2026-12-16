@@ -6,6 +6,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
 import com.stremio.mobile.player.PlaybackManager
+import com.stremio.mobile.player.Player
 import com.stremio.mobile.player.PlayerRuntimeState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +49,7 @@ class PartySyncController(
     val guestExitPlayerRequests: SharedFlow<String> = _guestExitPlayerRequests.asSharedFlow()
 
     private var isPlayerOpen = false
+    private var observedPlayer: Player? = null
     private var playerObserverJob: Job? = null
     private var heartbeatJob: Job? = null
     private var postLoadAlignJob: Job? = null
@@ -266,7 +268,10 @@ class PartySyncController(
     }
 
     fun setPlayerOpen(open: Boolean) {
-        if (isPlayerOpen == open && (if (open) playerObserverJob?.isActive == true else true)) {
+        val currentPlayer = if (open) playbackManager.getPlayer() else null
+        if (isPlayerOpen == open &&
+            (!open || (playerObserverJob?.isActive == true && observedPlayer === currentPlayer))
+        ) {
             return
         }
         isPlayerOpen = open
@@ -286,6 +291,7 @@ class PartySyncController(
         lastHardSeekAtMs = 0L
 
         if (!open) {
+            observedPlayer = null
             val hadActiveHostStream = client.room?.isHost == true &&
                 (client.room?.media != null || activeMedia != null)
             activeMedia = null
@@ -300,7 +306,8 @@ class PartySyncController(
             return
         }
 
-        val player = playbackManager.getPlayer() ?: return
+        val player = currentPlayer ?: return
+        observedPlayer = player
         val initialRuntime = player.runtimeState.value
         wasPlayingSnapshot = initialRuntime.isPlaying
         pausedPositionMs = initialRuntime.positionMs
@@ -334,6 +341,9 @@ class PartySyncController(
 
     fun setActiveMedia(media: PartyMediaState?) {
         activeMedia = media
+        if (media != null && isPlayerOpen && playbackManager.getPlayer() !== observedPlayer) {
+            setPlayerOpen(true)
+        }
         if (media != null && client.room?.isHost == true) {
             broadcastHostMedia(media)
         }
@@ -546,6 +556,8 @@ class PartySyncController(
                     hasPendingOps = client.hasPendingPlaybackOps(),
                     localPlaying = runtime.isPlaying,
                     remotePlaying = remotePlaying,
+                    isHost = room.isHost,
+                    eventKind = kind,
                 )
             ) {
                 applyRemotePlayback(room.playback, isHardSync = false)
@@ -589,12 +601,16 @@ class PartySyncController(
         }
         wasPlayingSnapshot = runtime.isPlaying
 
-        if (room.isHost &&
-            runtime.isPlaying &&
-            room.playback.status == "paused" &&
-            room.media != null
+        if (shouldAdoptHostInitialPlay(
+                isHost = room.isHost,
+                isPlaying = runtime.isPlaying,
+                roomPlaybackStatus = room.playback.status,
+                lastEventKind = room.lastEventKind,
+                hasMedia = room.media != null,
+            )
         ) {
-            val adoptKey = "${room.code}:${room.media.identityKey()}"
+            val media = room.media ?: return
+            val adoptKey = "${room.code}:${media.identityKey()}"
             if (initialPlayAdoptedKey != adoptKey) {
                 initialPlayAdoptedKey = adoptKey
                 suppressOutgoingUntilMs = now + SUPPRESS_OUTGOING_MS
@@ -918,7 +934,23 @@ class PartySyncController(
             hasPendingOps: Boolean,
             localPlaying: Boolean,
             remotePlaying: Boolean,
-        ): Boolean = !hasPendingOps && localPlaying != remotePlaying
+            isHost: Boolean = false,
+            eventKind: String? = null,
+        ): Boolean = !hasPendingOps &&
+            !(isHost && eventKind == "media_change") &&
+            localPlaying != remotePlaying
+
+        internal fun shouldAdoptHostInitialPlay(
+            isHost: Boolean,
+            isPlaying: Boolean,
+            roomPlaybackStatus: String,
+            lastEventKind: String?,
+            hasMedia: Boolean,
+        ): Boolean = isHost &&
+            isPlaying &&
+            roomPlaybackStatus == "paused" &&
+            hasMedia &&
+            (lastEventKind == "media_change" || lastEventKind == "room_created")
 
         internal fun shouldDeferSeekUntilLoaded(durationMs: Long): Boolean = durationMs <= 0L
     }

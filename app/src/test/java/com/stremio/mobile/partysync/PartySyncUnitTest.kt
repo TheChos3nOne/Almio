@@ -217,8 +217,49 @@ class PartySyncUnitTest {
     fun reconcilesSelfEchoOnlyWhenNoOpsPendingAndPlayStateDiverges() {
         assertFalse(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = true, localPlaying = true, remotePlaying = false))
         assertFalse(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = false, remotePlaying = false))
-        assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = true, remotePlaying = false))
+        assertFalse(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = true, remotePlaying = false, isHost = true, eventKind = "media_change"))
+        assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = true, remotePlaying = false, isHost = true, eventKind = "pause"))
         assertTrue(PartySyncController.shouldReconcileSelfEcho(hasPendingOps = false, localPlaying = false, remotePlaying = true))
+    }
+
+    @Test
+    fun adoptsHostInitialPlayOnlyOnMediaChangeOrRoomCreated() {
+        assertTrue(
+            PartySyncController.shouldAdoptHostInitialPlay(
+                isHost = true,
+                isPlaying = true,
+                roomPlaybackStatus = "paused",
+                lastEventKind = "media_change",
+                hasMedia = true,
+            ),
+        )
+        assertTrue(
+            PartySyncController.shouldAdoptHostInitialPlay(
+                isHost = true,
+                isPlaying = true,
+                roomPlaybackStatus = "paused",
+                lastEventKind = "room_created",
+                hasMedia = true,
+            ),
+        )
+        assertFalse(
+            PartySyncController.shouldAdoptHostInitialPlay(
+                isHost = true,
+                isPlaying = true,
+                roomPlaybackStatus = "paused",
+                lastEventKind = "pause",
+                hasMedia = true,
+            ),
+        )
+        assertFalse(
+            PartySyncController.shouldAdoptHostInitialPlay(
+                isHost = false,
+                isPlaying = true,
+                roomPlaybackStatus = "paused",
+                lastEventKind = "media_change",
+                hasMedia = true,
+            ),
+        )
     }
 
     @Test
