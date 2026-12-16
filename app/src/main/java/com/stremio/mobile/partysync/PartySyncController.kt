@@ -96,6 +96,9 @@ class PartySyncController(
                     is PartyClientEvent.ErrorMessage -> {
                         _uiState.update { it.copy(error = event.message) }
                         showBanner(event.message, 3500L)
+                        if (event.code == "HOST_ONLY" && isPlayerOpen) {
+                            client.room?.let { applyRemotePlayback(it.playback, isHardSync = true) }
+                        }
                     }
 
                     is PartyClientEvent.ChatReceived -> {
@@ -240,9 +243,17 @@ class PartySyncController(
         val runtime = playbackManager.getPlayer()?.runtimeState?.value
         val pos = runtime?.positionMs ?: pausedPositionMs
         val status = if (runtime?.isPlaying == true) "playing" else "paused"
-        val rate = runtime?.speed ?: 1.0f
+        val rate = effectivePlaybackRate(runtime?.speed)
         client.forceSync(pos, status, rate)
         showBanner("Synced everyone to your timestamp", 2200L)
+    }
+
+    private fun effectivePlaybackRate(reportedSpeed: Float? = null): Float {
+        if (activeNudgeRate != null) {
+            return client.room?.playback?.playbackRate?.coerceIn(0.25f, 4.0f) ?: 1.0f
+        }
+        val candidate = reportedSpeed ?: playbackManager.getPlayer()?.runtimeState?.value?.speed ?: 1.0f
+        return if (candidate.isFinite() && candidate in 0.25f..4.0f) candidate else 1.0f
     }
 
     fun syncToHostNow() {
@@ -325,27 +336,28 @@ class PartySyncController(
                 if (!room.isHost || room.playback.status != "playing") continue
                 val runtime = playbackManager.getPlayer()?.runtimeState?.value ?: continue
                 if (runtime.isPlaying) {
-                    val safeSpeed = if (activeNudgeRate != null) room.playback.playbackRate else runtime.speed
-                    client.sendPlaybackEvent("heartbeat", runtime.positionMs, safeSpeed)
+                    client.sendPlaybackEvent("heartbeat", runtime.positionMs, effectivePlaybackRate(runtime.speed))
                 }
             }
         }
 
         client.room?.let { activeRoom ->
-            if (activeRoom.isHost && activeRoom.media == null) {
+            val switchingHostMedia = activeMedia != null && activeRoom.media?.identityKey() != activeMedia?.identityKey()
+            if (activeRoom.isHost && (activeRoom.media == null || switchingHostMedia)) {
                 activeMedia?.let { broadcastHostMedia(it) }
+            } else {
+                onRoomStateForPlayer(activeRoom, isInitial = true)
             }
-            onRoomStateForPlayer(activeRoom, isInitial = true)
         }
     }
 
     fun setActiveMedia(media: PartyMediaState?) {
         activeMedia = media
-        if (media != null && isPlayerOpen && playbackManager.getPlayer() !== observedPlayer) {
-            setPlayerOpen(true)
-        }
         if (media != null && client.room?.isHost == true) {
             broadcastHostMedia(media)
+        }
+        if (media != null && isPlayerOpen && playbackManager.getPlayer() !== observedPlayer) {
+            setPlayerOpen(true)
         }
     }
 
@@ -379,7 +391,7 @@ class PartySyncController(
         val runtime = playbackManager.getPlayer()?.runtimeState?.value
         val isPlaying = explicitIsPlaying ?: runtime?.isPlaying ?: playbackManager.state.value.isPlaying
         val positionMs = explicitPositionMs ?: runtime?.positionMs ?: pausedPositionMs
-        val speed = explicitSpeed ?: runtime?.speed ?: 1.0f
+        val speed = explicitSpeed ?: effectivePlaybackRate(runtime?.speed)
         client.sendMediaChange(
             media = media,
             initialStatus = if (isPlaying) "playing" else "paused",
@@ -406,7 +418,7 @@ class PartySyncController(
         client.sendPlaybackEvent(
             action = if (willPause) "pause" else "play",
             positionMs = livePos,
-            playbackRate = speed,
+            playbackRate = effectivePlaybackRate(speed),
         )
         return true
     }
@@ -422,7 +434,7 @@ class PartySyncController(
         client.sendPlaybackEvent(
             action = "seek",
             positionMs = pausedPositionMs,
-            playbackRate = speed,
+            playbackRate = effectivePlaybackRate(speed),
         )
         return true
     }
@@ -501,8 +513,14 @@ class PartySyncController(
             if (media != null) {
                 val mediaKey = media.identityKey()
                 if (mediaKey.isNotEmpty() && lastGuestAutoLoadKey != mediaKey) {
+                    val alreadyPlayingSameMedia = isPlayerOpen && (
+                        activeMedia?.identityKey() == mediaKey ||
+                            lastHostBroadcastKey == "${nextRoom.code}:$mediaKey"
+                        )
                     lastGuestAutoLoadKey = mediaKey
-                    _guestMediaLoadRequests.tryEmit(media)
+                    if (!alreadyPlayingSameMedia) {
+                        _guestMediaLoadRequests.tryEmit(media)
+                    }
                 }
             } else {
                 lastGuestAutoLoadKey = null
@@ -510,6 +528,11 @@ class PartySyncController(
                     _guestExitPlayerRequests.tryEmit(noticeText?.takeIf { it.isNotBlank() } ?: "Host exited the stream")
                 }
             }
+        }
+
+        if (!prevIsHost && nextRoom.isHost && activeNudgeRate != null) {
+            activeNudgeRate = null
+            playbackManager.getPlayer()?.setPlaybackSpeed(nextRoom.playback.playbackRate.coerceIn(0.25f, 4.0f))
         }
 
         if (isPlayerOpen) {
@@ -526,12 +549,18 @@ class PartySyncController(
 
     private fun onRoomJoined(joinedRoom: PartyRoomState) {
         lastAppliedSeq = null
+        lastSentBufferState = false
+        bufferDebounceJob?.cancel()
+        bufferDebounceJob = null
         prevIsHost = joinedRoom.isHost
         if (!isPlayerOpen) return
-        val runtime = playbackManager.getPlayer()?.runtimeState?.value
-        val remotePlaying = joinedRoom.playback.status == "playing"
-        if (!joinedRoom.isHost || (runtime != null && runtime.isPlaying != remotePlaying)) {
-            applyRemotePlayback(joinedRoom.playback, isHardSync = !joinedRoom.isHost)
+        if (joinedRoom.isHost) {
+            val runtime = playbackManager.getPlayer()?.runtimeState?.value
+            val remotePlaying = joinedRoom.playback.status == "playing"
+            if (runtime != null && runtime.isPlaying != remotePlaying) {
+                applyRemotePlayback(joinedRoom.playback, isHardSync = false)
+            }
+            lastAppliedSeq = joinedRoom.seq
         }
     }
 
@@ -540,7 +569,7 @@ class PartySyncController(
         lastAppliedSeq = room.seq
 
         val kind = room.lastEventKind
-        if (kind == "options") return
+        if (kind == "options" && !isInitial) return
         val isMembershipEvent = kind == "peer_joined" || kind == "peer_left" || kind == "host_changed"
         if (room.isHost && (kind == "room_created" || isMembershipEvent)) return
         if (!room.isHost && !isInitial && isMembershipEvent) return
@@ -614,7 +643,7 @@ class PartySyncController(
             if (initialPlayAdoptedKey != adoptKey) {
                 initialPlayAdoptedKey = adoptKey
                 suppressOutgoingUntilMs = now + SUPPRESS_OUTGOING_MS
-                client.sendPlaybackEvent("play", runtime.positionMs, runtime.speed)
+                client.sendPlaybackEvent("play", runtime.positionMs, effectivePlaybackRate(runtime.speed))
             }
         }
 
@@ -668,8 +697,12 @@ class PartySyncController(
     private fun applyRemotePlayback(playback: PartyPlaybackState, isHardSync: Boolean) {
         val player = playbackManager.getPlayer() ?: return
         val runtime = player.runtimeState.value
-        val baseRate = playback.playbackRate.coerceIn(0.25f, 4.0f)
+        val selfBuffering = lastSentBufferState == true ||
+            client.room?.peers?.firstOrNull { it.id == client.room?.selfId }?.buffering == true
+        if (playback.status == "buffering" && selfBuffering) return
         val shouldPlay = playback.status == "playing"
+        if (!isHardSync && (selfBuffering || runtime.isBuffering) && shouldPlay) return
+        val baseRate = playback.playbackRate.coerceIn(0.25f, 4.0f)
         val targetPosMs = PartySyncMediaSanitizer.estimateTargetPositionMs(
             playback = playback,
             serverNowMs = client.estimateServerNowMs(),

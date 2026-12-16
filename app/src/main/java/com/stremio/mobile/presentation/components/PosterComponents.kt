@@ -137,7 +137,8 @@ fun PosterShelf(
                 }
 
                 else -> {
-                    items(shelf.items, key = { "${it.type}-${it.id}" }, contentType = { "poster" }) { item ->
+                    val uniqueItems = shelf.items.distinctBy { "${it.type}-${it.id}" }
+                    items(uniqueItems, key = { "${it.type}-${it.id}" }, contentType = { "poster" }) { item ->
                         PosterTile(
                             item = item,
                             mode = mode,

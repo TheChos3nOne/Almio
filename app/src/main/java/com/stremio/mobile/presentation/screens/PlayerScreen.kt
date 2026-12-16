@@ -10,6 +10,7 @@ import android.content.pm.ActivityInfo
 import android.media.AudioManager
 import android.net.Uri
 import android.view.View
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -140,6 +141,9 @@ fun PlayerScreen(
     onUserPlayPause: (willPause: Boolean, positionMs: Long, speed: Float) -> Boolean = { _, _, _ -> true },
     onUserSeek: (positionMs: Long, speed: Float) -> Boolean = { _, _ -> true },
     onUserSpeed: (speed: Float, positionMs: Long) -> Boolean = { _, _ -> true },
+    keepScreenOn: Boolean = true,
+    onPlay: () -> Unit = { player?.play() },
+    onPause: () -> Unit = { player?.pause() },
     modifier: Modifier = Modifier,
 ) {
     BackHandler {
@@ -208,23 +212,33 @@ fun PlayerScreen(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
-    val localSubtitleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        uri?.let(onLocalSubtitlePicked)
-    }
 
     // Gesture state lives in its own holder (PlayerGestures.kt) so that background player-state
     // changes (buffering, play/pause) can't resurface the controls overlay mid-gesture.
     val gestureState = rememberPlayerGestureState()
     // isMuted / lastVolume are shared with the controls' mute button, so they stay here.
-    var isMuted by remember { mutableStateOf(false) }
-    val initialVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-    var lastVolume by remember { mutableIntStateOf(if (initialVol > 0) initialVol else (audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) * 0.3f).toInt()) }
+    val maxVolume = remember(audioManager) { audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }
+    val initialVol = remember(audioManager) { audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) }
+    var isMuted by remember { mutableStateOf(initialVol == 0) }
+    var lastVolume by remember {
+        mutableIntStateOf(if (initialVol > 0) initialVol else (maxVolume * 0.3f).toInt().coerceAtLeast(1))
+    }
+    var volumeFraction by remember {
+        mutableFloatStateOf(if (maxVolume > 0) initialVol.toFloat() / maxVolume else 0f)
+    }
 
-    // Orientation & Status Bar visibility management
+    // Orientation, Brightness, Display Mode & Status Bar visibility management
     DisposableEffect(activity) {
         val originalOrientation = activity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         val window = activity?.window
-        
+        val originalBrightness = window?.attributes?.screenBrightness
+            ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        val originalDisplayModeId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            window?.attributes?.preferredDisplayModeId ?: 0
+        } else {
+            0
+        }
+
         // Force landscape playback
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
 
@@ -239,6 +253,12 @@ fun PlayerScreen(
         onDispose {
             activity?.requestedOrientation = originalOrientation
             if (window != null) {
+                window.attributes = window.attributes.apply {
+                    screenBrightness = originalBrightness
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        preferredDisplayModeId = originalDisplayModeId
+                    }
+                }
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.show(WindowInsetsCompat.Type.statusBars())
                 controller.show(WindowInsetsCompat.Type.navigationBars())
@@ -246,11 +266,31 @@ fun PlayerScreen(
         }
     }
 
-    // Dialogs / Track selectors
+    DisposableEffect(activity, keepScreenOn) {
+        val window = activity?.window
+        if (keepScreenOn) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+
+    // Dialogs / Track selectors / Active interaction flags
     var showAudioDialog by remember { mutableStateOf(false) }
     var showSubtitleDialog by remember { mutableStateOf(false) }
+    var isOverflowMenuOpen by remember { mutableStateOf(false) }
+    var isScrubbing by remember { mutableStateOf(false) }
     var audioDefaultApplied by remember(activeUri, player) { mutableStateOf(false) }
     var subtitleDefaultApplied by remember(activeUri, player) { mutableStateOf(false) }
+    val localSubtitleLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let {
+            subtitleDefaultApplied = true
+            onLocalSubtitlePicked(it)
+        }
+    }
 
     // Stats Panel
     var showStatsPanel by remember { mutableStateOf(false) }
@@ -307,6 +347,8 @@ fun PlayerScreen(
         gestureState.reset()
         showAudioDialog = false
         showSubtitleDialog = false
+        isOverflowMenuOpen = false
+        isScrubbing = false
         showStatsPanel = false
         torrentStats = null
     }
@@ -395,13 +437,18 @@ fun PlayerScreen(
         player?.setSubtitleStyle(subtitleStyle)
     }
 
+    val latestIsPlaying by rememberUpdatedState(isPlaying)
+    val latestPositionMs by rememberUpdatedState(positionMs)
+    val latestCurrentSpeed by rememberUpdatedState(currentSpeed)
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, player, profileSettings?.playInBackground) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
                 val playBg = profileSettings?.playInBackground ?: false
-                if (!playBg) {
-                    player?.pause()
+                if (!playBg && latestIsPlaying) {
+                    onUserPlayPause(true, latestPositionMs, latestCurrentSpeed)
+                    onPause()
+                    onPausedChanged(true)
                 }
             }
         }
@@ -425,8 +472,8 @@ fun PlayerScreen(
     }
 
     // Inactivity Auto-Hide Timer
-    LaunchedEffect(showControls, isPlaying, lastActivityTime) {
-        if (showControls && isPlaying) {
+    LaunchedEffect(showControls, isPlaying, lastActivityTime, isOverflowMenuOpen, showAudioDialog, showSubtitleDialog, isScrubbing) {
+        if (showControls && isPlaying && !isOverflowMenuOpen && !showAudioDialog && !showSubtitleDialog && !isScrubbing) {
             delay(3000)
             if (System.currentTimeMillis() - lastActivityTime >= 3000) {
                 showControls = false
@@ -549,9 +596,6 @@ fun PlayerScreen(
     } else {
         null
     }
-    val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-    val currentVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-    val volumeFraction = if (maxVolume > 0) currentVolume.toFloat() / maxVolume else 0f
     val speedOptions = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     val controlsState = PlayerControlsState(
         isPlaying = isPlaying,
@@ -565,7 +609,7 @@ fun PlayerScreen(
         showControls = showControls,
         hasInfoHash = infoHash != null,
         isStatsVisible = showStatsPanel,
-        canSelectSubtitles = runtimeState.subtitleTracks.isNotEmpty(),
+        canSelectSubtitles = player != null,
         canSelectAudio = runtimeState.audioTracks.isNotEmpty(),
         isMuted = isMuted,
         volumeFraction = volumeFraction,
@@ -578,7 +622,7 @@ fun PlayerScreen(
         onPlayPause = {
             val willPause = isPlaying
             if (onUserPlayPause(willPause, positionMs, currentSpeed)) {
-                if (willPause) player?.pause() else player?.play()
+                if (willPause) onPause() else onPlay()
                 onPausedChanged(willPause)
             }
             resetActivityTimer()
@@ -586,7 +630,8 @@ fun PlayerScreen(
         onSeekTo = { seekTo(it) },
         onSkipForward = {
             val seekDur = profileSettings?.seekTimeDuration ?: 10000L
-            val newPos = (positionMs + seekDur).coerceAtMost(durationMs)
+            val rawTarget = (positionMs + seekDur).coerceAtLeast(0L)
+            val newPos = if (durationMs > 0L) rawTarget.coerceAtMost(durationMs) else rawTarget
             seekTo(newPos)
             gestureState.showRightSeekIndicator = true
         },
@@ -619,10 +664,13 @@ fun PlayerScreen(
             if (isMuted) {
                 val restoreVol = if (lastVolume > 0) lastVolume else (maxVolume * 0.3f).toInt().coerceAtLeast(1)
                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, restoreVol, 0)
+                volumeFraction = if (maxVolume > 0) restoreVol.toFloat() / maxVolume else 0f
                 isMuted = false
             } else {
-                lastVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                val cur = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (cur > 0) lastVolume = cur
                 audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, 0, 0)
+                volumeFraction = 0f
                 isMuted = true
             }
             resetActivityTimer()
@@ -646,6 +694,14 @@ fun PlayerScreen(
         onTogglePartyChatPopup = {
             showControls = false
             onTogglePartyChatPopup()
+        },
+        onOverflowMenuExpandedChanged = { expanded ->
+            isOverflowMenuOpen = expanded
+            if (expanded) resetActivityTimer()
+        },
+        onScrubbingChanged = { scrubbing ->
+            isScrubbing = scrubbing
+            if (!scrubbing) resetActivityTimer()
         },
     )
 
@@ -690,13 +746,14 @@ fun PlayerScreen(
                         modifier = Modifier.fillMaxSize(),
                         factory = { context ->
                             (player?.createView(context) ?: View(context)).apply {
-                                keepScreenOn = true
+                                this.keepScreenOn = keepScreenOn
                                 onAttachView(this)
                             }
                         },
-                        update = {
-                            player?.setResizeMode(resizeMode)
-                            player?.setSubtitleStyle(subtitleStyle)
+                        update = { view ->
+                            if (view.keepScreenOn != keepScreenOn) {
+                                view.keepScreenOn = keepScreenOn
+                            }
                         }
                     )
                 }
@@ -744,13 +801,21 @@ fun PlayerScreen(
                         showControls = false
                         val seekDur = profileSettings?.seekTimeDuration ?: 10000L
                         val newPos = if (forward) {
-                            (positionMs + seekDur).coerceAtMost(durationMs)
+                            val rawTarget = (positionMs + seekDur).coerceAtLeast(0L)
+                            if (durationMs > 0L) rawTarget.coerceAtMost(durationMs) else rawTarget
                         } else {
                             (positionMs - seekDur).coerceAtLeast(0)
                         }
                         seekToSilently(newPos)
                     },
                     onSeekCommit = { seekToSilently(it) },
+                    onVolumeChanged = { fraction, volumeIndex ->
+                        volumeFraction = fraction
+                        isMuted = volumeIndex == 0
+                        if (volumeIndex > 0) {
+                            lastVolume = volumeIndex
+                        }
+                    },
                     key1 = player,
                     key2 = activeUri,
                 )
@@ -758,7 +823,7 @@ fun PlayerScreen(
 
         // Playback error overlay — shown when the codec/source fails so it's visible instead
         // of an infinite buffering spinner, with a one-tap retry.
-        if (playbackError != null) {
+        if (showFatalPlaybackError) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1005,6 +1070,7 @@ fun PlayerScreen(
         AudioTracksDialog(
             tracks = runtimeState.audioTracks,
             onSelect = { track ->
+                audioDefaultApplied = true
                 player?.selectAudioTrack(track.id)
                 onAudioTrackSelected(track)
                 showAudioDialog = false
@@ -1022,21 +1088,25 @@ fun PlayerScreen(
             interfaceLanguage = profileSettings?.interfaceLanguage,
             subtitleStyle = subtitleStyle,
             onSelectTrack = { track ->
+                subtitleDefaultApplied = true
                 player?.selectSubtitleTrack(track.id)
                 onSubtitleTrackSelected(track)
                 showSubtitleDialog = false
             },
             onDisableSubtitles = {
+                subtitleDefaultApplied = true
                 player?.disableSubtitles()
                 onSubtitlesDisabled()
                 showSubtitleDialog = false
             },
             onSubtitleSizeChange = { size ->
                 subtitleSizePercent = size
+                onSubtitlePrefsChanged(size, subtitleOffsetPercent)
                 onSubtitleStyleChanged(subtitleStyle.copy(sizePercent = size))
             },
             onSubtitleOffsetChange = { offset ->
                 subtitleOffsetPercent = offset
+                onSubtitlePrefsChanged(subtitleSizePercent, offset)
                 onSubtitleStyleChanged(subtitleStyle.copy(offsetPercent = offset))
             },
             onSubtitleDelayChange = { delay ->

@@ -7,6 +7,7 @@ import com.stremio.mobile.server.formatServerErrorMessage
 import com.stremio.mobile.server.StreamingServerState
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -29,6 +30,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -121,7 +123,9 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     .fillMaxSize()
                     .background(StremioBackgroundBrush),
             ) {
-            if (state.account.isAuthenticated || state.hasSavedAccount || state.downloads.isNotEmpty() || !state.isDeviceOnline) {
+            if (!state.showAuthFlow &&
+                (state.account.isAuthenticated || state.hasSavedAccount || state.downloads.isNotEmpty() || !state.isDeviceOnline)
+            ) {
                 BoardScreen(
                     state = state,
                     onRefresh = viewModel::refreshCatalogs,
@@ -134,6 +138,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onStartServer = viewModel::startServer,
                     onStopServer = viewModel::stopServer,
                     onCheckServer = viewModel::checkServerWorking,
+                    onLogin = viewModel::openAuthFlow,
                     onLogout = viewModel::logout,
                     onCloseDiscoverCatalog = viewModel::closeDiscoverCatalog,
                     onOpenDiscoverCatalog = viewModel::openDiscoverCatalog,
@@ -201,6 +206,8 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onLogin = viewModel::login,
                     onSignup = viewModel::signup,
                     onClearError = viewModel::clearAccountError,
+                    canContinueOffline = state.downloads.isNotEmpty(),
+                    onContinueOffline = viewModel::closeAuthFlow,
                 )
             }
 
@@ -234,7 +241,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                 ) {
                     DetailSheet(
                         details = details,
-                        inLibrary = state.library.items.any { it.id == details.item.id && it.type == details.item.type },
+                        inLibrary = details.inLibrary ?: state.library.items.any { it.id == details.item.id && it.type == details.item.type },
                         onBack = viewModel::closeDetails,
                         onToggleLibrary = { viewModel.toggleLibrary(details.item) },
                         onOpenStreams = { viewModel.openStreams(details.item) },
@@ -474,10 +481,17 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                             }
                         },
                         dismissButton = {
-                            androidx.compose.material3.TextButton(
-                                onClick = viewModel::dismissUpdateDialog
-                            ) {
-                                Text(text = "Not Now", color = MutedText)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                androidx.compose.material3.TextButton(
+                                    onClick = { viewModel.ignoreUpdate(update.info.tagName) }
+                                ) {
+                                    Text(text = "Skip", color = MutedText)
+                                }
+                                androidx.compose.material3.TextButton(
+                                    onClick = viewModel::dismissUpdateDialog
+                                ) {
+                                    Text(text = "Not Now", color = MutedText)
+                                }
                             }
                         },
                         containerColor = Color(0xFF2A2935),
@@ -623,6 +637,9 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onUserPlayPause = viewModel::onPlayerUserPlayPause,
                     onUserSeek = viewModel::onPlayerUserSeek,
                     onUserSpeed = viewModel::onPlayerUserSpeed,
+                    keepScreenOn = state.isKeepScreenOn,
+                    onPlay = viewModel::playPlayer,
+                    onPause = viewModel::pausePlayer,
                 )
             }
 
@@ -644,6 +661,28 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onUpdateServerUrl = viewModel::updatePartyServerUrl,
                     onResetServerUrl = viewModel::resetPartyServerUrl,
                 )
+            }
+
+            if (!isPlayerOpen && !partySyncState.bannerNotice.isNullOrBlank()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(top = 12.dp, start = 20.dp, end = 20.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xD9161526))
+                        .border(1.dp, AccentPurple.copy(alpha = 0.65f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 16.dp, vertical = 9.dp),
+                ) {
+                    Text(
+                        text = partySyncState.bannerNotice ?: "",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
 
             if (state.showAnalyticsDisclosure) {
@@ -735,6 +774,7 @@ private fun BoardScreen(
     onStartServer: () -> Unit,
     onStopServer: () -> Unit,
     onCheckServer: () -> Unit,
+    onLogin: () -> Unit,
     onLogout: () -> Unit,
     onCloseDiscoverCatalog: () -> Unit,
     onOpenDiscoverCatalog: (com.stremio.core.types.addon.ResourceRequest, String) -> Unit,
@@ -916,8 +956,8 @@ private fun BoardScreen(
                         }
                     }
                     state.boardShelves.forEachIndexed { index, shelf ->
-                        item(key = shelf.seeAllRequest?.toString() ?: shelf.title, contentType = "shelf") {
-                            val shelfKey = shelf.seeAllRequest ?: shelf.title
+                        val shelfKey = "${index}-${shelf.seeAllRequest?.toString() ?: shelf.title}"
+                        item(key = shelfKey, contentType = "shelf") {
                             LaunchedEffect(shelfKey) {
                                 onShelfVisible(index)
                             }
@@ -974,6 +1014,8 @@ private fun BoardScreen(
                         item { LoadingRow() }
                     } else if (state.discoverCatalog.error != null) {
                         item { EmptyState(state.discoverCatalog.error) }
+                    } else if (state.discoverCatalog.items.isEmpty()) {
+                        item { EmptyState("No items available.") }
                     } else {
                         val items = state.discoverCatalog.items
                         val chunks = items.chunked(3)
@@ -1076,6 +1118,8 @@ private fun BoardScreen(
                             item {
                                 SettingsPanel(
                                     email = state.account.email,
+                                    isAuthenticated = state.account.isAuthenticated,
+                                    onLogin = onLogin,
                                     onLogout = onLogout,
                                     onNavigateTo = { settingsSubScreen = it },
                                 )
@@ -1120,11 +1164,11 @@ private fun BoardScreen(
                                     )
                                 }
                                 else -> {
-                                    items(
+                                    itemsIndexed(
                                         items = state.addons.items,
-                                        key = { addon -> addon.transportUrl },
-                                        contentType = { "addon-row" },
-                                    ) { addon ->
+                                        key = { index, addon -> "${index}-${addon.transportUrl}" },
+                                        contentType = { _, _ -> "addon-row" },
+                                    ) { _, addon ->
                                         AddonRow(
                                             addon = addon,
                                             onClick = { onOpenAddonDetails(addon.transportUrl) },

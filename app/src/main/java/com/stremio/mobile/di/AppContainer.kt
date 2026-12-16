@@ -69,6 +69,7 @@ class AppContainer(context: Context) {
         core = core,
         authRepository = authRepository,
         queueManager = downloadQueueManager,
+        playbackManager = playbackManager,
     )
     val partySyncController = PartySyncController(
         context = context.applicationContext,

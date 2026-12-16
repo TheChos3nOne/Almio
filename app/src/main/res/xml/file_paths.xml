@@ -3,4 +3,7 @@
     <external-files-path
         name="updates"
         path="updates/" />
+    <files-path
+        name="internal_updates"
+        path="updates/" />
 </paths>

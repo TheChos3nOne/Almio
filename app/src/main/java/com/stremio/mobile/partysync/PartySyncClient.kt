@@ -25,6 +25,7 @@ import org.json.JSONObject
 import timber.log.Timber
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToLong
 
 sealed class PartyClientEvent {
@@ -44,7 +45,7 @@ sealed class PartyClientEvent {
     ) : PartyClientEvent()
 
     data class ChatReceived(val message: PartyChatMessage) : PartyClientEvent()
-    data class ErrorMessage(val message: String) : PartyClientEvent()
+    data class ErrorMessage(val message: String, val code: String? = null) : PartyClientEvent()
     data class ClockSync(val rttMs: Long, val clockOffsetMs: Long) : PartyClientEvent()
     data class ConnectionChanged(val connected: Boolean, val connecting: Boolean) : PartyClientEvent()
 }
@@ -86,19 +87,24 @@ class PartySyncClient(context: Context) {
     var clockOffsetMs: Long = 0L
         private set
 
+    @Volatile
     private var socket: WebSocket? = null
+    @Volatile
     private var activeSocketKey: String? = null
+    @Volatile
     private var welcomeDeferred: CompletableDeferred<String>? = null
     private val clientToken: String = UUID.randomUUID().toString()
+    @Volatile
     private var wantedRoomCode: String? = null
+    @Volatile
     private var wantedCreate = false
+    @Volatile
     private var isManualDisconnect = false
     private var reconnectJob: Job? = null
     private var pingJob: Job? = null
     private var lastPingSentAt = 0L
     private var reconnectAttempts = 0
-    @Volatile
-    private var pendingPlaybackOps = 0
+    private val pendingPlaybackOps = AtomicInteger(0)
     @Volatile
     private var pendingOpExpiresAtMs = 0L
     private val clockSamples = mutableListOf<ClockSample>()
@@ -135,19 +141,22 @@ class PartySyncClient(context: Context) {
     fun estimateServerNowMs(): Long = System.currentTimeMillis() + clockOffsetMs
 
     fun hasPendingPlaybackOps(nowMs: Long = System.currentTimeMillis()): Boolean =
-        pendingPlaybackOps > 0 && nowMs < pendingOpExpiresAtMs
+        pendingPlaybackOps.get() > 0 && nowMs < pendingOpExpiresAtMs
 
     private fun markPendingPlaybackOp() {
-        pendingPlaybackOps += 1
+        pendingPlaybackOps.incrementAndGet()
         pendingOpExpiresAtMs = System.currentTimeMillis() + pendingOpTimeoutMs(rttMs)
     }
 
     private fun clearPendingPlaybackOps() {
-        pendingPlaybackOps = 0
+        pendingPlaybackOps.set(0)
         pendingOpExpiresAtMs = 0L
     }
 
     suspend fun createRoom(name: String? = null) {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempts = 0
         val resolvedName = name?.let { updateDisplayName(it) } ?: displayName
         wantedRoomCode = null
         wantedCreate = true
@@ -161,6 +170,9 @@ class PartySyncClient(context: Context) {
     }
 
     suspend fun joinRoom(rawCode: String, name: String? = null) {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        reconnectAttempts = 0
         val code = normalizeRoomCode(rawCode)
         require(code.length == 6) { "Enter a valid 6-character party code." }
         val resolvedName = name?.let { updateDisplayName(it) } ?: displayName
@@ -327,8 +339,19 @@ class PartySyncClient(context: Context) {
         val ws = okHttp.newWebSocket(request, SocketListener(wsUrl, deferred))
         socket = ws
 
-        withTimeout(10_000L) {
-            deferred.await()
+        try {
+            withTimeout(10_000L) {
+                deferred.await()
+            }
+        } catch (t: Throwable) {
+            if (socket === ws) {
+                closeSocketSilently()
+                _connecting.value = false
+                _events.tryEmit(PartyClientEvent.ConnectionChanged(connected = false, connecting = false))
+            } else {
+                runCatching { ws.close(1000, "Connect timeout") }
+            }
+            throw t
         }
     }
 
@@ -373,24 +396,27 @@ class PartySyncClient(context: Context) {
 
     private fun scheduleReconnectIfNeeded() {
         if (isManualDisconnect) return
-        val codeToRejoin = wantedRoomCode ?: return
+        if (wantedRoomCode == null) return
         if (reconnectJob?.isActive == true) return
-        val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
-        reconnectAttempts += 1
         reconnectJob = scope.launch {
-            delay(delayMs)
-            if (isManualDisconnect) return@launch
-            runCatching {
-                ensureConnected(codeToRejoin)
-                sendJson(JSONObject().apply {
-                    put("type", "join_room")
-                    put("code", codeToRejoin)
-                    put("name", displayName)
-                    put("clientToken", clientToken)
-                })
-            }.onFailure { err ->
-                Timber.w(err, "PartySync reconnect attempt failed")
-                scheduleReconnectIfNeeded()
+            while (!isManualDisconnect) {
+                val codeToRejoin = wantedRoomCode ?: return@launch
+                val delayMs = RECONNECT_DELAYS_MS[reconnectAttempts.coerceAtMost(RECONNECT_DELAYS_MS.lastIndex)]
+                reconnectAttempts += 1
+                delay(delayMs)
+                if (isManualDisconnect || wantedRoomCode != codeToRejoin) return@launch
+                val ok = runCatching {
+                    ensureConnected(codeToRejoin)
+                    sendJson(JSONObject().apply {
+                        put("type", "join_room")
+                        put("code", codeToRejoin)
+                        put("name", displayName)
+                        put("clientToken", clientToken)
+                    })
+                }.onFailure { err ->
+                    Timber.w(err, "PartySync reconnect attempt failed")
+                }.getOrDefault(false)
+                if (ok) return@launch
             }
         }
     }
@@ -445,8 +471,7 @@ class PartySyncClient(context: Context) {
                     parsed.lastActorId == parsed.selfId &&
                     parsed.lastEventKind in PLAYBACK_OP_KINDS
                 ) {
-                    pendingPlaybackOps = (pendingPlaybackOps - 1).coerceAtLeast(0)
-                    if (pendingPlaybackOps == 0) {
+                    if (pendingPlaybackOps.updateAndGet { (it - 1).coerceAtLeast(0) } == 0) {
                         pendingOpExpiresAtMs = 0L
                     }
                 }
@@ -454,6 +479,9 @@ class PartySyncClient(context: Context) {
                 if (parsed.code.isNotEmpty()) {
                     wantedRoomCode = parsed.code
                     wantedCreate = false
+                }
+                if (msgType == "room_joined") {
+                    _events.tryEmit(PartyClientEvent.RoomJoined(parsed))
                 }
                 val notice = obj.optJSONObject("notice")
                 _events.tryEmit(
@@ -465,9 +493,6 @@ class PartySyncClient(context: Context) {
                         noticeText = notice?.optNullableString("text"),
                     ),
                 )
-                if (msgType == "room_joined") {
-                    _events.tryEmit(PartyClientEvent.RoomJoined(parsed))
-                }
             }
 
             "sync_tick" -> {
@@ -511,7 +536,7 @@ class PartySyncClient(context: Context) {
                     }
                 }
                 val msg = obj.optString("message").ifBlank { "PartySync error" }
-                _events.tryEmit(PartyClientEvent.ErrorMessage(msg))
+                _events.tryEmit(PartyClientEvent.ErrorMessage(msg, code.ifBlank { null }))
             }
         }
     }

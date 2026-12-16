@@ -1,7 +1,7 @@
 package com.stremio.mobile.download
 
-import android.net.Uri
 import com.stremio.mobile.core.StremioCore
+import java.net.URLEncoder
 import com.stremio.mobile.data.model.DownloadItemEntity
 import com.stremio.mobile.server.StreamingServerController
 import com.stremio.mobile.server.StreamingServerState
@@ -65,20 +65,15 @@ class TorrentDownloadEngine(
             trackers: List<String>,
             fileMustInclude: List<String>,
         ): String {
-            val queryParts = mutableListOf<String>()
-            trackers.filter { it.isNotBlank() }.distinct().forEach { tracker ->
-                val normalized = if (tracker.startsWith("tracker:", ignoreCase = true)) {
-                    tracker.removePrefix("tracker:").removePrefix("TRACKER:")
-                } else {
-                    tracker
-                }
-                queryParts.add("tr=${Uri.encode(normalized)}")
+            val queryParts = mutableListOf("download=1")
+            StremioCore.normalizeTrackerUrls(trackers).forEach { tracker ->
+                queryParts.add("tr=${URLEncoder.encode(tracker, "UTF-8").replace("+", "%20")}")
             }
             fileMustInclude.filter { it.isNotBlank() }.forEach { filter ->
-                queryParts.add("f=${Uri.encode(filter)}")
+                queryParts.add("f=${URLEncoder.encode(filter, "UTF-8").replace("+", "%20")}")
             }
-            val base = "$baseUrl/${infoHash.lowercase()}/$fileIndex"
-            return if (queryParts.isEmpty()) base else "$base?${queryParts.joinToString("&")}"
+            val base = "${baseUrl.trimEnd('/')}/${infoHash.lowercase()}/$fileIndex"
+            return "$base?${queryParts.joinToString("&")}"
         }
     }
 }

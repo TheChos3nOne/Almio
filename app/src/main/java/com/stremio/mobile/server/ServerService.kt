@@ -10,6 +10,7 @@ import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.stremio.mobile.R
+import timber.log.Timber
 
 class ServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
@@ -20,20 +21,31 @@ class ServerService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val useForeground = intent?.getBooleanExtra(EXTRA_FOREGROUND, true) ?: true
-        if (useForeground) {
-            val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle(getString(R.string.server_notification_title))
-                .setContentText(getString(R.string.server_notification_text))
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
-                .setOngoing(true)
-                .build()
-
-            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
-        } else {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        if (intent == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
-        return START_STICKY
+        val useForeground = intent.getBooleanExtra(EXTRA_FOREGROUND, true)
+        if (!useForeground) {
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(getString(R.string.server_notification_title))
+            .setContentText(getString(R.string.server_notification_text))
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setOngoing(true)
+            .build()
+
+        try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to promote ServerService to foreground")
+            stopSelf(startId)
+        }
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

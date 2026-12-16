@@ -9,13 +9,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,7 +25,6 @@ import com.stremio.mobile.core.theme.GlassSurface
 import com.stremio.mobile.core.theme.MutedText
 import com.stremio.mobile.presentation.components.ThemedButton
 import com.stremio.mobile.presentation.components.ThemedCard
-import com.stremio.mobile.presentation.components.ThemedTextButton
 import com.stremio.mobile.presentation.components.ThemedToggle
 import com.stremio.mobile.update.UpdateInfo
 import com.stremio.mobile.update.UpdateState
@@ -51,23 +45,6 @@ fun InfoSettingsScreen(
     onIgnoreUpdate: (String) -> Unit,
     onBack: () -> Unit,
 ) {
-    var dismissedDialogTag by rememberSaveable { mutableStateOf<String?>(null) }
-    val available = updateState as? UpdateState.Available
-    if (available != null && dismissedDialogTag != available.info.tagName) {
-        UpdateAvailableDialog(
-            info = available.info,
-            onUpdate = {
-                dismissedDialogTag = available.info.tagName
-                onDownloadAndInstallUpdate(available.info)
-            },
-            onLater = { dismissedDialogTag = available.info.tagName },
-            onSkip = {
-                dismissedDialogTag = available.info.tagName
-                onIgnoreUpdate(available.info.tagName)
-            },
-        )
-    }
-
     Column(
         modifier = Modifier.padding(horizontal = 16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -229,59 +206,6 @@ private fun DownloadProgress(state: UpdateState.Downloading) {
             fontSize = 12.sp,
         )
     }
-}
-
-@Composable
-private fun UpdateAvailableDialog(
-    info: UpdateInfo,
-    onUpdate: () -> Unit,
-    onLater: () -> Unit,
-    onSkip: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onLater,
-        title = {
-            Text(
-                text = "Update ${info.versionName} available",
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 18.sp,
-            )
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    text = info.apkName,
-                    color = MutedText,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = info.releaseNotes.ifBlank { "A new APK release is ready to install." },
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    lineHeight = 18.sp,
-                    maxLines = 8,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        },
-        confirmButton = {
-            ThemedButton(
-                text = "Update",
-                onClick = onUpdate,
-            )
-        },
-        dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ThemedTextButton(text = "Skip this version", onClick = onSkip)
-                ThemedTextButton(text = "Later", onClick = onLater)
-            }
-        },
-        containerColor = GlassSurface,
-        shape = RoundedCornerShape(20.dp),
-    )
 }
 
 @Composable

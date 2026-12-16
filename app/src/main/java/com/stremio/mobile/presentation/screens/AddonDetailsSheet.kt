@@ -170,8 +170,21 @@ fun AddonDetailsSheet(
                         ThemedButton(
                             text = "Configure",
                             onClick = {
-                                val url = addon.transportUrl.replace("manifest.json", "configure")
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                val normalized = if (addon.transportUrl.startsWith("stremio://", ignoreCase = true)) {
+                                    "https://" + addon.transportUrl.substring("stremio://".length)
+                                } else {
+                                    addon.transportUrl
+                                }
+                                val url = normalized.replace("manifest.json", "configure")
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                }.onFailure {
+                                    android.widget.Toast.makeText(
+                                        context,
+                                        "No app found to open link.",
+                                        android.widget.Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
                             },
                             containerColor = Color(0x26FFFFFF),
                         )

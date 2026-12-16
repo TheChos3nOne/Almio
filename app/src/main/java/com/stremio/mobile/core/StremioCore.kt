@@ -401,6 +401,12 @@ class StremioCore(context: Context) {
      * @param guessStreamPath when true (movies), the core auto-selects the stream path so streams
      *   load without an explicit [videoId].
      */
+    fun getPersistedProfileJson(): String? {
+        return (storage.get("profile") as? com.stremio.core.Storage.Result.Ok)?.value
+    }
+
+    fun getMetaDetails(): MetaDetails = Core.getState(Field.META_DETAILS)
+
     fun metaDetails(type: String, id: String, videoId: String?, guessStreamPath: Boolean): Flow<MetaDetails> {
         val metaPath = ResourcePath(resource = "meta", type = type, id = id)
         val streamPath = videoId?.let { ResourcePath(resource = "stream", type = type, id = it) }
@@ -415,9 +421,16 @@ class StremioCore(context: Context) {
                 dispatchLoad(ActionLoad.Args.MetaDetails(selected), Field.META_DETAILS)
                 emit(getMetaDetails())
             }
+            .filter { details ->
+                val sel = details.selected ?: return@filter false
+                if (sel.metaPath.type != type || sel.metaPath.id != id) return@filter false
+                when {
+                    videoId != null -> sel.streamPath?.type == type && sel.streamPath?.id == videoId
+                    guessStreamPath -> sel.guessStreamPath || sel.streamPath != null
+                    else -> true
+                }
+            }
     }
-
-    fun getMetaDetails(): MetaDetails = Core.getState(Field.META_DETAILS)
 
     /** The episodes/videos of the loaded meta item, once it is ready (empty otherwise). */
     fun extractVideos(details: MetaDetails): List<Video> {
@@ -483,9 +496,14 @@ class StremioCore(context: Context) {
     }
 
     /** Flattens every addon's ready streams into [CoreStream]s, tagging each with its origin. */
-    fun extractStreams(details: MetaDetails): List<CoreStream> {
+    fun extractStreams(details: MetaDetails, expectedVideoId: String? = null): List<CoreStream> {
         val metaRequest = details.metaItem?.request
-        return details.streams.flatMap { loadable: LoadableStreams ->
+        val filtered = if (expectedVideoId != null) {
+            details.streams.filter { it.request.path.id == expectedVideoId }
+        } else {
+            details.streams
+        }
+        return filtered.flatMap { loadable: LoadableStreams ->
             val content = loadable.content
             if (content is LoadableStreams.Content.Ready) {
                 content.value.streams.map { stream ->
@@ -521,7 +539,10 @@ class StremioCore(context: Context) {
         val tramvai = (option.stream.source as? Stream.Source.Tramvai)?.value
         if (tramvai == null) {
             return newStateFlow(Field.PLAYER)
-                .map { directUrl(getPlayer().stream) }
+                .map {
+                    val p = getPlayer()
+                    if (p.selected?.stream == option.stream) directUrl(p.stream) else null
+                }
                 .onStart {
                     dispatchLoad(ActionLoad.Args.Player(selected), Field.PLAYER)
                     // Direct URL streams need no conversion.
@@ -544,7 +565,11 @@ class StremioCore(context: Context) {
                 when (val content = converted?.content) {
                     is LoadableConvertedStream.Content.Ready -> {
                         val url = directUrl(content.value)
-                        if (url != null && (player.selected?.stream == option.stream || url.contains(tramvai.infoHash, ignoreCase = true))) {
+                        if (url != null &&
+                            player.selected?.stream == option.stream &&
+                            player.selected?.streamRequest == option.streamRequest &&
+                            url.contains(tramvai.infoHash, ignoreCase = true)
+                        ) {
                             enrichLocalTorrentUrl(url, option.stream)
                         } else {
                             null
@@ -621,7 +646,9 @@ class StremioCore(context: Context) {
      */
     fun getResumePositionMs(streamRequest: ResourceRequest?): Long {
         val state = getPlayer().libraryItem?.state ?: return 0L
-        return if (state.videoId == streamRequest?.path?.id) state.timeOffset else 0L
+        if (state.videoId != streamRequest?.path?.id) return 0L
+        if (state.duration > 0L && state.timeOffset >= (state.duration * 0.95).toLong()) return 0L
+        return state.timeOffset.coerceAtLeast(0L)
     }
 
     fun playerTimeChanged(timeMs: Long, durationMs: Long) {

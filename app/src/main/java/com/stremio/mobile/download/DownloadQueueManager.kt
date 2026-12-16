@@ -1,8 +1,10 @@
 package com.stremio.mobile.download
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import com.stremio.core.types.resource.Stream
@@ -37,6 +39,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import timber.log.Timber
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.coroutineContext
 
 class DownloadQueueManager(
     context: Context,
@@ -72,7 +75,7 @@ class DownloadQueueManager(
     private val _smartDownloadNextEpisode = MutableStateFlow(prefs.getBoolean(KEY_SMART_NEXT_EPISODE, true))
     val smartDownloadNextEpisodeFlow: StateFlow<Boolean> = _smartDownloadNextEpisode.asStateFlow()
 
-    private val _storageStats = MutableStateFlow(storageVolumeManager.getStorageStats())
+    private val _storageStats = MutableStateFlow(StorageStats())
     val storageStatsFlow: StateFlow<StorageStats> = _storageStats.asStateFlow()
 
     val downloadsFlow: StateFlow<List<DownloadItemEntity>> = database.downloadsFlow
@@ -83,6 +86,25 @@ class DownloadQueueManager(
     private var notificationUpdateListener: (() -> Unit)? = null
 
     init {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scope.launch { onNetworkChanged() }
+                }
+
+                override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                    scope.launch { onNetworkChanged() }
+                }
+
+                override fun onLost(network: Network) {
+                    scope.launch { onNetworkChanged() }
+                }
+            })
+        }.onFailure { error ->
+            Timber.w(error, "Could not register network callback for DownloadQueueManager")
+        }
+
         scope.launch {
             val allItems = database.getAllDownloadItems()
             // Purge any broken/tiny completed downloads (< 512 KB, e.g. WatchHub HTML stubs)
@@ -106,10 +128,41 @@ class DownloadQueueManager(
         notificationUpdateListener = listener
     }
 
+    fun isWaitingForWifiOnly(): Boolean = _wifiOnly.value && !isConnectedToUnmeteredWifi()
+
     fun setWifiOnly(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_WIFI_ONLY, enabled).apply()
         _wifiOnly.value = enabled
-        scope.launch { pumpQueue() }
+        scope.launch {
+            if (enabled && !isConnectedToUnmeteredWifi()) {
+                pauseActiveDownloadsForWifiConstraint()
+            } else {
+                pumpQueue()
+            }
+        }
+    }
+
+    private suspend fun onNetworkChanged() {
+        if (_wifiOnly.value && !isConnectedToUnmeteredWifi()) {
+            pauseActiveDownloadsForWifiConstraint()
+        } else {
+            pumpQueue()
+        }
+    }
+
+    private suspend fun pauseActiveDownloadsForWifiConstraint() {
+        val activeIds = activeJobs.keys.toList()
+        cancelAndJoinJobs(activeIds)
+        val affected = database.getAllDownloadItems().filter {
+            it.status == DownloadStatus.DOWNLOADING ||
+                (it.status == DownloadStatus.QUEUED && it.errorReason == null)
+        }
+        affected.forEach { item ->
+            database.updateDownloadStatus(item.videoId, DownloadStatus.QUEUED, "Waiting for Wi-Fi…")
+        }
+        if (activeIds.isNotEmpty() || affected.isNotEmpty()) {
+            notifyService()
+        }
     }
 
     fun setTriggerMode(mode: DownloadTriggerMode) {
@@ -262,11 +315,8 @@ class DownloadQueueManager(
                 createdAt = System.currentTimeMillis(),
             )
 
-            // Cancel any active job for the same videoId before replacing its download entity
-            activeJobs.remove(videoId)?.let { existingJob ->
-                existingJob.cancel()
-                runCatching { existingJob.join() }
-            }
+            // Cancel and join any active job for the same videoId before replacing its download entity
+            cancelAndJoinJob(videoId)
             val prevItem = database.getDownloadItem(videoId)
             if (prevItem != null &&
                 (prevItem.infoHash != infoHash || prevItem.streamUrl != streamUrl || prevItem.fileIndex != fileIdx)
@@ -290,24 +340,38 @@ class DownloadQueueManager(
                     embedded = false,
                 )
             }
-            launch {
-                assetBundler.bundleAssetsForDownload(
-                    meta = metaEntity,
-                    item = downloadEntity,
-                    streamSubtitles = streamSubtitles,
-                    videoHash = hints.videoHash,
-                    videoSize = hints.videoSize,
-                )
-            }
+            assetBundler.startBundling(
+                meta = metaEntity,
+                item = downloadEntity,
+                streamSubtitles = streamSubtitles,
+                videoHash = hints.videoHash,
+                videoSize = hints.videoSize,
+            )
 
             startForegroundDownloadService()
             pumpQueue()
         }
     }
 
+    private suspend fun cancelAndJoinJob(videoId: String) {
+        val job = activeJobs[videoId] ?: return
+        job.cancel()
+        runCatching { job.join() }
+        activeJobs.remove(videoId, job)
+    }
+
+    private suspend fun cancelAndJoinJobs(videoIds: Collection<String>) {
+        val pairs = videoIds.mapNotNull { id -> activeJobs[id]?.let { id to it } }
+        pairs.forEach { (_, job) -> job.cancel() }
+        pairs.forEach { (id, job) ->
+            runCatching { job.join() }
+            activeJobs.remove(id, job)
+        }
+    }
+
     fun pauseDownload(videoId: String) {
         scope.launch {
-            activeJobs.remove(videoId)?.cancel()
+            cancelAndJoinJob(videoId)
             database.updateDownloadStatus(videoId, DownloadStatus.PAUSED)
             notifyService()
             pumpQueue()
@@ -328,8 +392,7 @@ class DownloadQueueManager(
     fun pauseAllDownloads() {
         scope.launch {
             val activeItems = database.getAllDownloadItems().filter { it.status.isActive }
-            activeJobs.values.forEach { it.cancel() }
-            activeJobs.clear()
+            cancelAndJoinJobs(activeJobs.keys.toList())
             activeItems.forEach { item ->
                 database.updateDownloadStatus(item.videoId, DownloadStatus.PAUSED)
             }
@@ -355,7 +418,8 @@ class DownloadQueueManager(
 
     fun deleteDownload(videoId: String) {
         scope.launch {
-            activeJobs.remove(videoId)?.cancel()
+            cancelAndJoinJob(videoId)
+            assetBundler.cancelAndJoin(videoId)
             val item = database.getDownloadItem(videoId)
             database.deleteDownloadItem(videoId)
             if (item != null) {
@@ -370,9 +434,9 @@ class DownloadQueueManager(
     fun deleteSeriesDownloads(metaId: String) {
         scope.launch {
             val items = database.getDownloadsForMeta(metaId)
-            items.forEach { item ->
-                activeJobs.remove(item.videoId)?.cancel()
-            }
+            val ids = items.map { it.videoId }
+            cancelAndJoinJobs(ids)
+            ids.forEach { assetBundler.cancelAndJoin(it) }
             database.deleteSeriesDownloads(metaId)
             items.forEach { item ->
                 storageVolumeManager.deleteVideoFiles(item.metaId, item.videoId, item.localVideoPath)
@@ -386,8 +450,8 @@ class DownloadQueueManager(
 
     fun deleteAllDownloads() {
         scope.launch {
-            activeJobs.values.forEach { it.cancel() }
-            activeJobs.clear()
+            cancelAndJoinJobs(activeJobs.keys.toList())
+            assetBundler.cancelAndJoinAll()
             database.deleteAllDownloads()
             storageVolumeManager.deleteAllDownloadsOnDisk()
             refreshStorageStats()
@@ -405,6 +469,7 @@ class DownloadQueueManager(
     }
 
     suspend fun pumpQueue() {
+        var shouldEnsureService = false
         queueMutex.withLock {
             // Check Wi-Fi constraint
             if (_wifiOnly.value && !isConnectedToUnmeteredWifi()) {
@@ -412,84 +477,107 @@ class DownloadQueueManager(
                 return
             }
 
-            // Clean up finished jobs
-            val deadKeys = activeJobs.entries.filter { !it.value.isActive }.map { it.key }
+            // Clean up finished jobs (only remove completed jobs, never Cancelling ones still unwinding I/O)
+            val deadKeys = activeJobs.entries.filter { it.value.isCompleted }.map { it.key }
             deadKeys.forEach { activeJobs.remove(it) }
 
             val slotsAvailable = (MAX_CONCURRENT_DOWNLOADS - activeJobs.size).coerceAtLeast(0)
-            if (slotsAvailable == 0) return
+            if (slotsAvailable == 0) {
+                shouldEnsureService = activeJobs.isNotEmpty()
+                return@withLock
+            }
 
             val queuedItems = database.getAllDownloadItems()
                 .filter { it.status == DownloadStatus.QUEUED && !activeJobs.containsKey(it.videoId) }
                 .sortedBy { it.createdAt }
                 .take(slotsAvailable)
 
+            var startedAny = false
             for (item in queuedItems) {
                 val job = scope.launch {
                     executeDownloadJob(item.videoId)
                 }
                 activeJobs[item.videoId] = job
+                startedAny = true
             }
+            shouldEnsureService = startedAny || activeJobs.isNotEmpty()
+        }
+        if (shouldEnsureService) {
+            startForegroundDownloadService()
         }
     }
 
     private suspend fun executeDownloadJob(videoId: String) {
-        var attempt = 0
-        while (attempt < MAX_RETRIES) {
-            val currentItem = database.getDownloadItem(videoId) ?: return
-            if (currentItem.status == DownloadStatus.PAUSED || currentItem.status == DownloadStatus.COMPLETED) {
-                return
-            }
-
-            if (_wifiOnly.value && !isConnectedToUnmeteredWifi()) {
-                database.updateDownloadStatus(videoId, DownloadStatus.QUEUED, "Waiting for Wi-Fi…")
-                notifyService()
-                return
-            }
-
-            try {
-                database.updateDownloadStatus(videoId, DownloadStatus.DOWNLOADING, null)
-                notifyService()
-
-                when (currentItem.sourceType) {
-                    DownloadSourceType.HTTP -> {
-                        httpEngine.download(
-                            item = currentItem,
-                            onProgressNotification = { notifyService() },
-                        )
-                    }
-                    DownloadSourceType.TORRENT -> {
-                        torrentEngine.download(
-                            item = currentItem,
-                            onProgressNotification = { notifyService() },
-                        )
-                    }
+        val currentJob = coroutineContext[Job]
+        var exitedNaturally = false
+        try {
+            var attempt = 0
+            while (attempt < MAX_RETRIES) {
+                val currentItem = database.getDownloadItem(videoId) ?: return
+                if (currentItem.status == DownloadStatus.PAUSED || currentItem.status == DownloadStatus.COMPLETED) {
+                    return
                 }
 
-                refreshStorageStats()
-                notifyService()
-                break
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (e: Exception) {
-                attempt++
-                Timber.e(e, "Download attempt %d/%d failed for %s", attempt, MAX_RETRIES, videoId)
-                if (attempt >= MAX_RETRIES) {
-                    database.updateDownloadStatus(
-                        videoId = videoId,
-                        status = DownloadStatus.FAILED,
-                        errorReason = e.message ?: "Download failed",
-                    )
+                if (_wifiOnly.value && !isConnectedToUnmeteredWifi()) {
+                    database.updateDownloadStatus(videoId, DownloadStatus.QUEUED, "Waiting for Wi-Fi…")
                     notifyService()
-                } else {
-                    delay(2_500L * attempt)
+                    return
                 }
+
+                try {
+                    database.updateDownloadStatus(videoId, DownloadStatus.DOWNLOADING, null)
+                    notifyService()
+
+                    when (currentItem.sourceType) {
+                        DownloadSourceType.HTTP -> {
+                            httpEngine.download(
+                                item = currentItem,
+                                onProgressNotification = { notifyService() },
+                            )
+                        }
+                        DownloadSourceType.TORRENT -> {
+                            torrentEngine.download(
+                                item = currentItem,
+                                onProgressNotification = { notifyService() },
+                            )
+                        }
+                    }
+
+                    refreshStorageStats()
+                    notifyService()
+                    exitedNaturally = true
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    attempt++
+                    Timber.e(e, "Download attempt %d/%d failed for %s", attempt, MAX_RETRIES, videoId)
+                    if (attempt >= MAX_RETRIES) {
+                        database.updateDownloadStatus(
+                            videoId = videoId,
+                            status = DownloadStatus.FAILED,
+                            errorReason = e.message ?: "Download failed",
+                        )
+                        notifyService()
+                        exitedNaturally = true
+                    } else {
+                        delay(2_500L * attempt)
+                    }
+                }
+            }
+        } finally {
+            if (currentJob != null) {
+                activeJobs.remove(videoId, currentJob)
+            } else {
+                activeJobs.remove(videoId)
             }
         }
-
-        activeJobs.remove(videoId)
-        notifyService()
-        pumpQueue()
+        if (exitedNaturally) {
+            scope.launch {
+                notifyService()
+                pumpQueue()
+            }
+        }
     }
 
     fun runSmartCleanupIfEnabled() {
@@ -502,10 +590,25 @@ class DownloadQueueManager(
         }
     }
 
+    private fun isAppInForeground(): Boolean {
+        return runCatching {
+            val info = ActivityManager.RunningAppProcessInfo()
+            ActivityManager.getMyMemoryState(info)
+            info.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+        }.getOrDefault(false)
+    }
+
     private fun startForegroundDownloadService() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !isAppInForeground()) {
+            Timber.d("Skipping OfflineDownloadService FGS promotion while app is backgrounded")
+            return
+        }
         runCatching {
-            val intent = Intent(appContext, OfflineDownloadService::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val isForegroundCall = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            val intent = Intent(appContext, OfflineDownloadService::class.java).apply {
+                putExtra(OfflineDownloadService.EXTRA_STARTED_FOREGROUND, isForegroundCall)
+            }
+            if (isForegroundCall) {
                 appContext.startForegroundService(intent)
             } else {
                 appContext.startService(intent)
@@ -530,8 +633,11 @@ class DownloadQueueManager(
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        val isWifiOrEthernet = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        return isWifiOrEthernet &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
     companion object {

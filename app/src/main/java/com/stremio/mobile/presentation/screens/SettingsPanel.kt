@@ -72,6 +72,8 @@ enum class SettingsSubScreen {
 @Composable
 fun SettingsPanel(
     email: String?,
+    isAuthenticated: Boolean,
+    onLogin: () -> Unit,
     onLogout: () -> Unit,
     onNavigateTo: (SettingsSubScreen) -> Unit,
 ) {
@@ -110,17 +112,25 @@ fun SettingsPanel(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = if (email != null) "Logged in" else "Guest Mode",
+                            text = if (isAuthenticated) "Logged in" else "Guest Mode",
                             color = MutedText,
                             fontSize = 13.sp,
                         )
                     }
                 }
-                AuthButton(
-                    text = "Log out",
-                    containerColor = Color(0x15FFFFFF),
-                    onClick = onLogout,
-                )
+                if (isAuthenticated) {
+                    AuthButton(
+                        text = "Log out",
+                        containerColor = Color(0x15FFFFFF),
+                        onClick = onLogout,
+                    )
+                } else {
+                    AuthButton(
+                        text = "Log in / Sign up",
+                        containerColor = AccentPurple,
+                        onClick = onLogin,
+                    )
+                }
             }
         }
 

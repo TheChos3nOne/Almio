@@ -9,7 +9,7 @@ class StubStreamingServerController : StreamingServerController {
 
     override val state: StateFlow<StreamingServerState> = mutableState
 
-    override suspend fun start() {
+    override suspend fun start(allowForegroundService: Boolean) {
         val current = mutableState.value
         if (current is StreamingServerState.Ready || current is StreamingServerState.Failed) {
             return

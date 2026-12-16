@@ -170,6 +170,12 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun refreshFlowsFromDisk() {
+        synchronized(lock) {
+            refreshFlowsLocked()
+        }
+    }
+
+    private fun refreshFlowsLocked() {
         runCatching {
             val items = getAllDownloadItems()
             val metas = getAllMediaMetas().associateBy { it.metaId }
@@ -201,8 +207,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                 put("updatedAt", meta.updatedAt)
             }
             writableDatabase.insertWithOnConflict(TABLE_META, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun updateMediaMetaArtwork(metaId: String, localPosterPath: String?, localBackdropPath: String?) {
@@ -257,8 +263,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
         synchronized(lock) {
             val values = toContentValues(item)
             writableDatabase.insertWithOnConflict(TABLE_DOWNLOADS, null, values, SQLiteDatabase.CONFLICT_REPLACE)
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun getDownloadItem(videoId: String): DownloadItemEntity? {
@@ -332,8 +338,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                 }
             }
             writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun updateDownloadProgress(
@@ -358,9 +364,16 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                     put("localVideoPath", localVideoPath)
                 }
             }
-            writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            val rows = writableDatabase.update(
+                TABLE_DOWNLOADS,
+                values,
+                "videoId = ? AND status = ?",
+                arrayOf(videoId, DownloadStatus.DOWNLOADING.name),
+            )
+            if (rows > 0) {
+                refreshFlowsLocked()
+            }
         }
-        refreshFlowsFromDisk()
     }
 
     fun markDownloadCompleted(
@@ -381,8 +394,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                 put("completedAt", completedAt)
             }
             writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun updateVideoThumbPath(videoId: String, localThumbPath: String) {
@@ -391,8 +404,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                 put("localThumbPath", localThumbPath)
             }
             writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun updateStreamSourceUrl(videoId: String, newUrl: String) {
@@ -401,8 +414,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                 put("streamUrl", newUrl)
             }
             writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun updatePlaybackProgress(
@@ -423,8 +436,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                 }
             }
             writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun getItemsPendingSync(): List<DownloadItemEntity> {
@@ -447,14 +460,23 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
-    fun markProgressSynced(videoId: String) {
+    fun markProgressSynced(videoId: String, expectedPositionMs: Long? = null) {
         synchronized(lock) {
             val values = ContentValues().apply {
                 put("needsProgressSync", 0)
             }
-            writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            if (expectedPositionMs != null) {
+                writableDatabase.update(
+                    TABLE_DOWNLOADS,
+                    values,
+                    "videoId = ? AND playbackPositionMs = ?",
+                    arrayOf(videoId, expectedPositionMs.toString()),
+                )
+            } else {
+                writableDatabase.update(TABLE_DOWNLOADS, values, "videoId = ?", arrayOf(videoId))
+            }
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun getSmartAutoDeleteCandidates(cutoffTimestampMs: Long): List<DownloadItemEntity> {
@@ -535,8 +557,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
                     db.delete(TABLE_META, "metaId = ?", arrayOf(item.metaId))
                 }
             }
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun deleteSeriesDownloads(metaId: String) {
@@ -554,8 +576,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
             } finally {
                 db.endTransaction()
             }
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     fun deleteAllDownloads() {
@@ -570,8 +592,8 @@ class OfflineDatabase(context: Context) : SQLiteOpenHelper(
             } finally {
                 db.endTransaction()
             }
+            refreshFlowsLocked()
         }
-        refreshFlowsFromDisk()
     }
 
     private fun toContentValues(item: DownloadItemEntity): ContentValues {

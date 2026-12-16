@@ -18,6 +18,17 @@ import java.io.File
 @OptIn(UnstableApi::class)
 internal object ExternalSubtitleParser {
 
+    sealed class LoadResult {
+        data class Parsed(val subtitle: Subtitle) : LoadResult()
+        data class UnsupportedFormat(val workingUrl: String) : LoadResult()
+        data class FetchFailed(val reason: String?) : LoadResult()
+    }
+
+    private data class ReadResult(
+        val bytes: ByteArray? = null,
+        val error: String? = null,
+    )
+
     private data class TimedCueEntry(
         val startUs: Long,
         val endUs: Long,
@@ -89,17 +100,39 @@ internal object ExternalSubtitleParser {
         okHttpClient: OkHttpClient,
         url: String,
         fallbackUrl: String? = null,
-    ): Subtitle? {
+    ): Subtitle? = (loadResultFromUri(context, okHttpClient, url, fallbackUrl) as? LoadResult.Parsed)?.subtitle
+
+    fun loadResultFromUri(
+        context: Context,
+        okHttpClient: OkHttpClient,
+        url: String,
+        fallbackUrl: String? = null,
+    ): LoadResult {
         val candidates = buildList {
             if (url.isNotBlank()) add(url)
             if (!fallbackUrl.isNullOrBlank() && fallbackUrl != url) add(fallbackUrl)
         }
+        if (candidates.isEmpty()) return LoadResult.FetchFailed("Subtitle URL is empty")
+        var firstWorkingUrl: String? = null
+        var lastFetchError: String? = null
         for (candidate in candidates) {
-            val bytes = readBytes(context, okHttpClient, candidate) ?: continue
+            val read = readBytes(context, okHttpClient, candidate)
+            val bytes = read.bytes
+            if (bytes == null) {
+                lastFetchError = read.error ?: lastFetchError
+                continue
+            }
+            if (firstWorkingUrl == null) {
+                firstWorkingUrl = candidate
+            }
             val parsed = parseBytes(bytes, candidate)
-            if (parsed != null) return parsed
+            if (parsed != null) return LoadResult.Parsed(parsed)
         }
-        return null
+        return if (firstWorkingUrl != null) {
+            LoadResult.UnsupportedFormat(firstWorkingUrl)
+        } else {
+            LoadResult.FetchFailed(lastFetchError ?: "Could not fetch subtitle")
+        }
     }
 
     private fun parseFallbackSubtitle(bytes: ByteArray, header: String, path: String): Subtitle? {
@@ -210,26 +243,35 @@ internal object ExternalSubtitleParser {
         return ((hours * 3600L + minutes * 60L + seconds) * 100L + centis) * 10_000L
     }
 
-    private fun readBytes(context: Context, okHttpClient: OkHttpClient, rawUrl: String): ByteArray? {
+    private fun readBytes(context: Context, okHttpClient: OkHttpClient, rawUrl: String): ReadResult {
         val uri = Uri.parse(rawUrl)
         val scheme = uri.scheme?.lowercase()
         return when (scheme) {
             "file" -> {
-                val path = uri.path ?: return null
+                val path = uri.path ?: return ReadResult(error = "Missing file path")
                 val file = File(path)
-                if (file.isFile) runCatching { file.readBytes() }.getOrNull() else null
+                if (!file.isFile) {
+                    ReadResult(error = "Subtitle file not found")
+                } else {
+                    runCatching { ReadResult(bytes = file.readBytes()) }
+                        .getOrElse { ReadResult(error = it.message ?: "Failed to read file") }
+                }
             }
             "content" -> runCatching {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            }.getOrNull()
+                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes != null) ReadResult(bytes = bytes) else ReadResult(error = "Could not open subtitle URI")
+            }.getOrElse { ReadResult(error = it.message ?: "Failed to open subtitle URI") }
             "http", "https" -> runCatching {
                 val request = Request.Builder().url(rawUrl).get().build()
                 okHttpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@use null
-                    response.body?.bytes()
+                    if (!response.isSuccessful) {
+                        return@use ReadResult(error = "HTTP ${response.code}")
+                    }
+                    val bytes = response.body?.bytes()
+                    if (bytes != null) ReadResult(bytes = bytes) else ReadResult(error = "Empty response")
                 }
-            }.getOrNull()
-            else -> null
+            }.getOrElse { ReadResult(error = it.message ?: "Network error") }
+            else -> ReadResult(error = "Unsupported subtitle scheme")
         }
     }
 

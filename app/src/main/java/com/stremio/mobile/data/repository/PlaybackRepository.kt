@@ -33,6 +33,10 @@ class PlaybackRepository(
 
     fun release() = playbackManager.release()
 
+    fun play() = playbackManager.play()
+
+    fun pause() = playbackManager.pause()
+
     fun loadOfflineDownload(
         item: DownloadItemEntity,
         offlineSubtitles: List<OfflineSubtitleEntity>,
@@ -59,9 +63,24 @@ class PlaybackRepository(
         val settings = runCatching { core.getCtx().profile.settings }.getOrNull()
         val onlineResume = runCatching {
             val state = core.getPlayer().libraryItem?.state
-            if (state != null && state.videoId == item.videoId) state.timeOffset else 0L
+            if (state != null &&
+                state.videoId == item.videoId &&
+                (state.duration <= 0L || state.timeOffset < (state.duration * 0.95).toLong())
+            ) {
+                state.timeOffset.coerceAtLeast(0L)
+            } else {
+                0L
+            }
         }.getOrDefault(0L)
-        val startPositionMs = overrideStartPositionMs ?: maxOf(item.playbackPositionMs, onlineResume)
+        val localResume = if (
+            item.watchedCompletedAt != null ||
+            (item.durationMs > 0L && item.playbackPositionMs >= (item.durationMs * 0.95).toLong())
+        ) {
+            0L
+        } else {
+            item.playbackPositionMs.coerceAtLeast(0L)
+        }
+        val startPositionMs = overrideStartPositionMs ?: maxOf(localResume, onlineResume)
 
         playbackManager.load(
             uri = localUri,

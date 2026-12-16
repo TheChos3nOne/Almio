@@ -125,6 +125,7 @@ fun Modifier.playerGestures(
     onSingleTap: () -> Unit,
     onDoubleTapSeek: (forward: Boolean) -> Unit,
     onSeekCommit: (Long) -> Unit,
+    onVolumeChanged: (volumeFraction: Float, volumeIndex: Int) -> Unit = { _, _ -> },
     key1: Any?,
     key2: Any?,
 ): Modifier = this.pointerInput(key1, key2) {
@@ -168,94 +169,105 @@ fun Modifier.playerGestures(
         val seekStartPositionMs = position()
 
         val pointerId = down.id
-        while (true) {
-            val event = awaitPointerEvent()
-            val dragPointer = event.changes.find { it.id == pointerId } ?: break
+        var liftedNormally = false
+        try {
+            while (true) {
+                val event = awaitPointerEvent()
+                val dragPointer = event.changes.find { it.id == pointerId } ?: break
 
-            if (dragPointer.pressed) {
-                val currentPosition = dragPointer.position
-                val diff = currentPosition - startPosition
+                if (dragPointer.pressed) {
+                    val currentPosition = dragPointer.position
+                    val diff = currentPosition - startPosition
 
-                if (!isDrag) {
-                    val distance = diff.getDistance()
-                    if (distance > gestureSlop) {
-                        isDrag = true
-                        state.isGestureActive = true
-                        onGestureStart()
-                        if (abs(diff.y) > abs(diff.x)) {
-                            dragGestureType = verticalGestureType
-                            state.activeGestureType = verticalGestureType
-                        } else {
-                            // VLC-style swipe-to-seek: drag horizontally anywhere
-                            // to scrub, release to commit.
-                            dragGestureType = "seek"
-                            state.activeGestureType = "seek"
-                            state.seekGestureStartMs = seekStartPositionMs
-                            state.seekPreviewMs = seekStartPositionMs
+                    if (!isDrag) {
+                        val distance = diff.getDistance()
+                        if (distance > gestureSlop) {
+                            isDrag = true
+                            state.isGestureActive = true
+                            onGestureStart()
+                            if (abs(diff.y) > abs(diff.x)) {
+                                dragGestureType = verticalGestureType
+                                state.activeGestureType = verticalGestureType
+                            } else {
+                                // VLC-style swipe-to-seek: drag horizontally anywhere
+                                // to scrub, release to commit.
+                                dragGestureType = "seek"
+                                state.activeGestureType = "seek"
+                                state.seekGestureStartMs = seekStartPositionMs
+                                state.seekPreviewMs = seekStartPositionMs
+                            }
+                            state.showGestureOverlay = true
                         }
-                        state.showGestureOverlay = true
                     }
-                }
 
-                if (isDrag) {
-                    dragPointer.consume()
-                    when (dragGestureType) {
-                        "brightness" -> {
-                            val deltaPercent = -(currentPosition.y - startPosition.y) / screenHeight
-                            val targetBrightness = (initialBrightness + deltaPercent).coerceIn(0f, 1f)
-                            state.gestureBrightness = targetBrightness
-                            activity?.let { act ->
-                                val lp = act.window.attributes
-                                lp.screenBrightness = targetBrightness
-                                act.window.attributes = lp
+                    if (isDrag) {
+                        dragPointer.consume()
+                        when (dragGestureType) {
+                            "brightness" -> {
+                                val deltaPercent = -(currentPosition.y - startPosition.y) / screenHeight
+                                val targetBrightness = (initialBrightness + deltaPercent).coerceIn(0f, 1f)
+                                state.gestureBrightness = targetBrightness
+                                activity?.let { act ->
+                                    val lp = act.window.attributes
+                                    lp.screenBrightness = targetBrightness
+                                    act.window.attributes = lp
+                                }
+                            }
+                            "volume" -> {
+                                val deltaPercent = -(currentPosition.y - startPosition.y) / screenHeight
+                                val targetVolumePercent = (initialVolume + deltaPercent).coerceIn(0f, 1f)
+                                state.gestureVolume = targetVolumePercent
+                                val targetVol = (targetVolumePercent * maxVol).toInt().coerceIn(0, maxVol)
+                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                onVolumeChanged(targetVolumePercent, targetVol)
+                            }
+                            "seek" -> {
+                                val dur = duration()
+                                val deltaMs = ((currentPosition.x - startPosition.x) / screenWidth) * SEEK_GESTURE_RANGE_MS
+                                val rawTarget = (seekStartPositionMs + deltaMs.toLong()).coerceAtLeast(0L)
+                                state.seekPreviewMs = if (dur > 0L) rawTarget.coerceAtMost(dur) else rawTarget
                             }
                         }
-                        "volume" -> {
-                            val deltaPercent = -(currentPosition.y - startPosition.y) / screenHeight
-                            val targetVolumePercent = (initialVolume + deltaPercent).coerceIn(0f, 1f)
-                            state.gestureVolume = targetVolumePercent
-                            val targetVol = (targetVolumePercent * maxVol).toInt().coerceIn(0, maxVol)
-                            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-                        }
-                        "seek" -> {
-                            val deltaMs = ((currentPosition.x - startPosition.x) / screenWidth) * SEEK_GESTURE_RANGE_MS
-                            state.seekPreviewMs = (seekStartPositionMs + deltaMs.toLong()).coerceIn(0L, duration())
+                    }
+                } else {
+                    dragPointer.consume()
+                    liftedNormally = true
+                    break
+                }
+            }
+        } finally {
+            if (!isDrag) {
+                if (liftedNormally) {
+                    val endTime = System.currentTimeMillis()
+                    val tapDuration = endTime - startTime
+                    val distance = (lastTapPosition - startPosition).getDistance()
+
+                    if (tapDuration < 300) {
+                        if (endTime - lastTapTime < 300 && distance < 100) {
+                            // Double tap!
+                            val forward = startPosition.x >= screenWidth / 2f
+                            if (forward) state.showRightSeekIndicator = true else state.showLeftSeekIndicator = true
+                            onDoubleTapSeek(forward)
+                            lastTapTime = 0L
+                        } else {
+                            // Single tap!
+                            onSingleTap()
+                            lastTapTime = endTime
+                            lastTapPosition = startPosition
                         }
                     }
                 }
             } else {
-                dragPointer.consume()
-                break
-            }
-        }
-
-        if (!isDrag) {
-            val endTime = System.currentTimeMillis()
-            val tapDuration = endTime - startTime
-            val distance = (lastTapPosition - startPosition).getDistance()
-
-            if (tapDuration < 300) {
-                if (endTime - lastTapTime < 300 && distance < 100) {
-                    // Double tap!
-                    val forward = startPosition.x >= screenWidth / 2f
-                    if (forward) state.showRightSeekIndicator = true else state.showLeftSeekIndicator = true
-                    onDoubleTapSeek(forward)
-                    lastTapTime = 0L
-                } else {
-                    // Single tap!
-                    onSingleTap()
-                    lastTapTime = endTime
-                    lastTapPosition = startPosition
+                if (liftedNormally && dragGestureType == "seek") {
+                    state.seekPreviewMs?.let { onSeekCommit(it) }
+                }
+                state.seekPreviewMs = null
+                state.isGestureActive = false
+                if (!liftedNormally || dragGestureType == "seek") {
+                    state.activeGestureType = null
+                    state.showGestureOverlay = false
                 }
             }
-        } else {
-            if (dragGestureType == "seek") {
-                state.seekPreviewMs?.let { onSeekCommit(it) }
-                state.seekPreviewMs = null
-            }
-            // Drag ended: indicator lingers briefly then hides (no fade animation).
-            state.isGestureActive = false
-            state.activeGestureType = null
         }
     }
 }
@@ -271,10 +283,11 @@ fun PlayerGestureOverlays(
     modifier: Modifier = Modifier,
 ) {
     // Auto-hide the volume/brightness/seek HUD shortly after dragging stops.
-    LaunchedEffect(state.activeGestureType) {
-        if (state.activeGestureType == null && state.showGestureOverlay) {
+    LaunchedEffect(state.isGestureActive, state.showGestureOverlay, state.activeGestureType) {
+        if (!state.isGestureActive && state.showGestureOverlay) {
             delay(1000)
             state.showGestureOverlay = false
+            state.activeGestureType = null
         }
     }
     if (state.showLeftSeekIndicator) {

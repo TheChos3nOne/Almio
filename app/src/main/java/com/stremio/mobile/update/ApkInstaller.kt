@@ -10,6 +10,7 @@ import java.io.File
 
 class ApkInstaller(private val context: Context) {
     fun install(file: File): Boolean {
+        require(file.exists() && file.length() > 0L) { "APK file is missing or empty." }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {

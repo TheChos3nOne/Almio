@@ -434,7 +434,11 @@ fun StreamsSheet(
                         .fillMaxWidth()
                         .weight(1f)
                 ) {
-                    items(filteredEpisodes, key = { it.videoId }) { episode ->
+                    items(
+                        count = filteredEpisodes.size,
+                        key = { index -> "${filteredEpisodes[index].videoId}-$index" },
+                    ) { index ->
+                        val episode = filteredEpisodes[index]
                         val downloadItem = downloadsByVideoId[episode.videoId]
                         EpisodeRow(
                             episode = episode,
@@ -528,7 +532,11 @@ fun StreamsSheet(
                             .fillMaxWidth()
                             .weight(1f)
                     ) {
-                        items(visibleStreams, key = { it.key }) { option ->
+                        items(
+                            count = visibleStreams.size,
+                            key = { index -> "${visibleStreams[index].key}-$index" },
+                        ) { index ->
+                            val option = visibleStreams[index]
                             StreamRow(
                                 option = option,
                                 enabled = !state.isResolving,
@@ -1356,7 +1364,11 @@ private fun SeasonDownloadConfirmationDialog(
                             .heightIn(max = 280.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        items(confirmation.availableStreams, key = { it.key }) { opt ->
+                        items(
+                            count = confirmation.availableStreams.size,
+                            key = { index -> "${confirmation.availableStreams[index].key}-$index" },
+                        ) { index ->
+                            val opt = confirmation.availableStreams[index]
                             val isSelected = opt.key == confirmation.selectedOption?.key
                             val isDual = isDualAudio(opt.name, opt.description)
                             val optSingleBytes = parseSizeBytes(opt.size)

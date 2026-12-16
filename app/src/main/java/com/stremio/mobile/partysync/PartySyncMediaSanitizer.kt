@@ -82,7 +82,7 @@ object PartySyncMediaSanitizer {
         val addonBasePrivate = isDebridOrPrivateUrl(addonBaseUrl)
         val isDebridSanitized = rawUrlPrivate || addonBasePrivate
 
-        val safeUrl = if (resolvedHash == null && rawUrl != null && !rawUrlPrivate) rawUrl else null
+        val safeUrl = if (resolvedHash == null && rawUrl != null && !isDebridSanitized) rawUrl else null
         val detailPath = buildDetailPath(contentType, metaId, videoId)
 
         if (resolvedHash == null && safeUrl == null && detailPath == null) {

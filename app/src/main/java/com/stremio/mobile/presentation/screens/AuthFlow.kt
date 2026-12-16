@@ -62,6 +62,8 @@ fun AuthFlow(
     onLogin: (String, String) -> Unit,
     onSignup: (String, String, Boolean) -> Unit,
     onClearError: () -> Unit,
+    canContinueOffline: Boolean = false,
+    onContinueOffline: () -> Unit = {},
 ) {
     var screen by rememberSaveable { mutableStateOf(AuthScreen.Intro) }
 
@@ -69,6 +71,8 @@ fun AuthFlow(
         AuthScreen.Intro -> IntroScreen(
             isLoading = isLoading,
             error = error,
+            canContinueOffline = canContinueOffline,
+            onContinueOffline = onContinueOffline,
             onLoginClicked = {
                 onClearError()
                 screen = AuthScreen.Login
@@ -113,6 +117,8 @@ fun AuthFlow(
 private fun IntroScreen(
     isLoading: Boolean,
     error: String?,
+    canContinueOffline: Boolean,
+    onContinueOffline: () -> Unit,
     onLoginClicked: () -> Unit,
     onSignupClicked: () -> Unit,
 ) {
@@ -194,6 +200,13 @@ private fun IntroScreen(
                 onClick = onLoginClicked,
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
+            if (canContinueOffline) {
+                ThemedTextButton(
+                    text = "Continue to Offline Downloads",
+                    onClick = onContinueOffline,
+                    modifier = Modifier.align(Alignment.CenterHorizontally),
+                )
+            }
         }
     }
 }

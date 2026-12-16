@@ -281,8 +281,20 @@ class AuthRepository(
     fun authenticateTrakt(context: Context) {
         val user = runCatching { core.getCtx().profile.auth?.user }.getOrNull() ?: return
         val url = "https://www.strem.io/trakt/auth/${user.id}"
-        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-        context.startActivity(intent)
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            if (context !is android.app.Activity) {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        runCatching {
+            context.startActivity(intent)
+        }.onFailure {
+            android.widget.Toast.makeText(
+                context,
+                "No app found to open Trakt authorization.",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
+        }
     }
 
     suspend fun logoutTrakt() {
@@ -303,7 +315,10 @@ class AuthRepository(
     }
 
     fun clearSavedSession() {
-        preferences.edit().clear().apply()
+        preferences.edit()
+            .remove("authKey")
+            .remove("email")
+            .apply()
     }
 
     suspend fun loginWithToken(authKey: String) {

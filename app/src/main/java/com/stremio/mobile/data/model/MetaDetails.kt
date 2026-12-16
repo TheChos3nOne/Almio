@@ -9,6 +9,7 @@ data class MetaDetails(
     val runtime: String? = null,
     val year: String? = null,
     val trailer: String? = null,
+    val inLibrary: Boolean? = null,
     val isLoading: Boolean = false,
     val error: String? = null,
 )

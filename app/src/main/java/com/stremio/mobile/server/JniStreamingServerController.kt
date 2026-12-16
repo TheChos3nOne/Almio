@@ -4,7 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import timber.log.Timber
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -40,7 +42,7 @@ class JniStreamingServerController(
         private external fun getServerUrlNative(): String?
     }
 
-    override suspend fun start() {
+    override suspend fun start(allowForegroundService: Boolean) {
         startMutex.withLock {
             val current = mutableState.value
             if (current is StreamingServerState.Ready) {
@@ -53,16 +55,24 @@ class JniStreamingServerController(
             }
 
             mutableState.value = StreamingServerState.Starting
-            val useForeground = useForegroundService()
+            val shouldUseForeground = allowForegroundService && useForegroundService()
             val serviceIntent = Intent(context, ServerService::class.java).apply {
-                putExtra(ServerService.EXTRA_FOREGROUND, useForeground)
+                putExtra(ServerService.EXTRA_FOREGROUND, shouldUseForeground)
             }
             try {
                 val url = withContext(Dispatchers.IO) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && useForeground) {
-                        context.startForegroundService(serviceIntent)
+                    if (shouldUseForeground) {
+                        runCatching {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                context.startForegroundService(serviceIntent)
+                            } else {
+                                context.startService(serviceIntent)
+                            }
+                        }.onFailure { fgsError ->
+                            Timber.tag(TAG).w(fgsError, "Could not start ServerService in foreground; continuing without foreground notification")
+                        }
                     } else {
-                        context.startService(serviceIntent)
+                        runCatching { context.stopService(Intent(context, ServerService::class.java)) }
                     }
 
                     val configDir = File(context.filesDir, "stream-server").absolutePath
@@ -84,6 +94,11 @@ class JniStreamingServerController(
                     stopNativeServer()
                     mutableState.value = StreamingServerState.Failed(message)
                 }
+            } catch (ce: CancellationException) {
+                Timber.tag(TAG).d("Streaming server start cancelled")
+                stopNativeServer()
+                mutableState.value = StreamingServerState.Stopped
+                throw ce
             } catch (e: Exception) {
                 Timber.tag(TAG).e(e, "Error starting native server")
                 dumpServerLogsToLogcat("start exception")
@@ -94,16 +109,16 @@ class JniStreamingServerController(
     }
 
     override suspend fun stop() {
-        stopNativeServer()
-        mutableState.value = StreamingServerState.Stopped
+        startMutex.withLock {
+            stopNativeServer()
+            mutableState.value = StreamingServerState.Stopped
+        }
     }
 
     private suspend fun stopNativeServer() {
-        withContext(Dispatchers.IO) {
+        withContext(NonCancellable + Dispatchers.IO) {
             runCatching { stopServerNative() }
-            try {
-                context.stopService(Intent(context, ServerService::class.java))
-            } catch (ignored: Exception) {}
+            runCatching { context.stopService(Intent(context, ServerService::class.java)) }
         }
     }
 

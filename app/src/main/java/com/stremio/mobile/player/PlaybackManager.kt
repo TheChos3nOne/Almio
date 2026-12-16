@@ -4,17 +4,20 @@ import android.content.Context
 import android.net.Uri
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import java.util.concurrent.atomic.AtomicLong
 
 data class PlaybackState(
     val activeUri: String? = null,
     val title: String? = null,
     val isPlaying: Boolean = false,
+    val loadNonce: Long = 0L,
 )
 
 class PlaybackManager(
     private val context: Context,
 ) {
     private val mutableState = MutableStateFlow(PlaybackState())
+    private val loadNonce = AtomicLong(0L)
     private var player: Player? = null
 
     val state: StateFlow<PlaybackState> = mutableState
@@ -44,7 +47,12 @@ class PlaybackManager(
                 it.reportNonFatalError(fallbackMessage)
             }
         }
-        mutableState.value = PlaybackState(activeUri = uri.toString(), title = title, isPlaying = !startPaused)
+        mutableState.value = PlaybackState(
+            activeUri = uri.toString(),
+            title = title,
+            isPlaying = !startPaused,
+            loadNonce = loadNonce.incrementAndGet(),
+        )
     }
 
     fun attachView(view: android.view.View) = Unit
@@ -72,7 +80,7 @@ class PlaybackManager(
     fun release() {
         player?.release()
         player = null
-        mutableState.value = PlaybackState()
+        mutableState.value = PlaybackState(loadNonce = loadNonce.incrementAndGet())
     }
 
     fun getPlayer(): Player? = player

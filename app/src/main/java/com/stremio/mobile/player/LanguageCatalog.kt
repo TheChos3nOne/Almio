@@ -75,19 +75,32 @@ object LanguageCatalog {
     private var cachedNames: Map<String, String>? = null
 
     fun toCode(value: String?): String? {
-        val raw = value?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotBlank() } ?: return null
+        val raw = value
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            ?.replace('_', '-')
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
         aliases[raw]?.let { return it }
-        if (raw.length == 3) return raw
+        if (raw.length == 3 && raw.all { it in 'a'..'z' }) return raw
 
         if ('-' in raw) {
-            runCatching {
+            val fromTag = runCatching {
                 Locale.forLanguageTag(raw).isO3Language.lowercase(Locale.ROOT)
-            }.getOrNull()?.let { return aliases[it] ?: it }
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+            if (fromTag != null) return aliases[fromTag] ?: fromTag
+
+            val primary = raw.substringBefore('-').takeIf { it.isNotBlank() } ?: return null
+            aliases[primary]?.let { return it }
+            if (primary.length == 3 && primary.all { it in 'a'..'z' }) return primary
+            return runCatching {
+                Locale.Builder().setLanguage(primary).build().isO3Language.lowercase(Locale.ROOT)
+            }.getOrNull()?.takeIf { it.isNotBlank() }?.let { aliases[it] ?: it }
         }
 
         return runCatching {
             Locale.Builder().setLanguage(raw).build().isO3Language.lowercase(Locale.ROOT)
-        }.getOrNull()?.let { aliases[it] ?: it }
+        }.getOrNull()?.takeIf { it.isNotBlank() }?.let { aliases[it] ?: it }
     }
 
     fun matches(left: String?, right: String?): Boolean {

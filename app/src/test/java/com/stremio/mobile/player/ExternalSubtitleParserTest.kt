@@ -3,6 +3,7 @@ package com.stremio.mobile.player
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -74,5 +75,15 @@ class ExternalSubtitleParserTest {
     fun returnsNullOnEmptyOrInvalidSubtitleData() {
         assertNull(ExternalSubtitleParser.parseBytes(ByteArray(0), "https://subs.example/empty.srt"))
         assertNull(ExternalSubtitleParser.parseBytes("not a subtitle".toByteArray(), "https://subs.example/bad.srt"))
+    }
+
+    @Test
+    fun languageCatalogNormalizesUnderscoresAndHandlesUnknownTags() {
+        assertEquals("eng", LanguageCatalog.toCode("en_US"))
+        assertEquals("pob", LanguageCatalog.toCode("pt_BR"))
+        assertTrue(LanguageCatalog.matches("en_US", "eng"))
+        assertFalse(LanguageCatalog.matches("en", "fr"))
+        assertNull(LanguageCatalog.toCode("123-456"))
+        assertNull(LanguageCatalog.toCode("xx-yy"))
     }
 }

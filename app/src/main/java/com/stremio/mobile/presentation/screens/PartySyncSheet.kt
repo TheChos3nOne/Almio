@@ -110,7 +110,7 @@ fun PartySyncSheet(
     var serverInput by remember(state.serverUrl) { mutableStateOf(state.serverUrl) }
     val chatListState = rememberLazyListState()
 
-    LaunchedEffect(state.chatMessages.size) {
+    LaunchedEffect(state.chatMessages.lastOrNull()?.id, state.chatMessages.size) {
         if (state.chatMessages.isNotEmpty()) {
             chatListState.animateScrollToItem(state.chatMessages.size - 1)
         }
@@ -762,7 +762,7 @@ fun PartyFloatingChatPopup(
     var input by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    LaunchedEffect(messages.size) {
+    LaunchedEffect(messages.lastOrNull()?.id, messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }

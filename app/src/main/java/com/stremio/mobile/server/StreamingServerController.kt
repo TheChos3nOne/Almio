@@ -12,7 +12,7 @@ sealed interface StreamingServerState {
 interface StreamingServerController {
     val state: StateFlow<StreamingServerState>
 
-    suspend fun start()
+    suspend fun start(allowForegroundService: Boolean = true)
 
     suspend fun stop()
 }

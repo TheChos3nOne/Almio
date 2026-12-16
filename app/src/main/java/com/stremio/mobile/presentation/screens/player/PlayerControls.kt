@@ -53,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -124,6 +125,8 @@ class PlayerControlsActions(
     val onToggleStats: () -> Unit,
     val onOpenParty: () -> Unit = {},
     val onTogglePartyChatPopup: () -> Unit = {},
+    val onOverflowMenuExpandedChanged: (Boolean) -> Unit = {},
+    val onScrubbingChanged: (Boolean) -> Unit = {},
 )
 
 @Composable
@@ -568,6 +571,10 @@ private fun ModernTopPill(
     // when revealed) and no duplicate controls — every action lives in exactly one place.
     var moreExpanded by remember { mutableStateOf(false) }
 
+    DisposableEffect(Unit) {
+        onDispose { actions.onOverflowMenuExpandedChanged(false) }
+    }
+
     PlayerGlassCard(
         backdrop = backdrop,
         glassEffectsMode = glassEffectsMode,
@@ -618,7 +625,13 @@ private fun ModernTopPill(
             )
 
             Box {
-                IconButton(onClick = { moreExpanded = true }, modifier = Modifier.size(40.dp)) {
+                IconButton(
+                    onClick = {
+                        moreExpanded = true
+                        actions.onOverflowMenuExpandedChanged(true)
+                    },
+                    modifier = Modifier.size(40.dp),
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.MoreVert,
                         contentDescription = "More",
@@ -627,7 +640,10 @@ private fun ModernTopPill(
                 }
                 DropdownMenu(
                     expanded = moreExpanded,
-                    onDismissRequest = { moreExpanded = false },
+                    onDismissRequest = {
+                        moreExpanded = false
+                        actions.onOverflowMenuExpandedChanged(false)
+                    },
                     modifier = Modifier.background(Color(0xEE141422)),
                 ) {
                     if (state.canSelectSubtitles) {
@@ -638,6 +654,7 @@ private fun ModernTopPill(
                             },
                             onClick = {
                                 moreExpanded = false
+                                actions.onOverflowMenuExpandedChanged(false)
                                 actions.onShowSubtitles()
                             },
                         )
@@ -650,6 +667,7 @@ private fun ModernTopPill(
                             },
                             onClick = {
                                 moreExpanded = false
+                                actions.onOverflowMenuExpandedChanged(false)
                                 actions.onShowAudio()
                             },
                         )
@@ -661,6 +679,7 @@ private fun ModernTopPill(
                         },
                         onClick = {
                             moreExpanded = false
+                            actions.onOverflowMenuExpandedChanged(false)
                             actions.onCycleSpeed()
                         },
                     )
@@ -671,6 +690,7 @@ private fun ModernTopPill(
                         },
                         onClick = {
                             moreExpanded = false
+                            actions.onOverflowMenuExpandedChanged(false)
                             actions.onCycleAspect()
                         },
                     )
@@ -681,6 +701,7 @@ private fun ModernTopPill(
                         },
                         onClick = {
                             moreExpanded = false
+                            actions.onOverflowMenuExpandedChanged(false)
                             actions.onToggleMute()
                         },
                     )
@@ -697,6 +718,7 @@ private fun ModernTopPill(
                             },
                             onClick = {
                                 moreExpanded = false
+                                actions.onOverflowMenuExpandedChanged(false)
                                 actions.onToggleStats()
                             },
                         )
@@ -804,22 +826,34 @@ private fun PlayerTimeline(
     actions: PlayerControlsActions,
     modifier: Modifier = Modifier,
 ) {
+    val duration = state.durationMs.coerceAtLeast(1L)
+    val liveProgress = (state.positionMs.toFloat() / duration).coerceIn(0f, 1f)
+    val bufferedProgress = (state.bufferedPositionMs.toFloat() / duration).coerceIn(0f, 1f)
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubProgress by remember { mutableFloatStateOf(liveProgress) }
+    val displayProgress = if (isScrubbing) scrubProgress else liveProgress
+    val displayPosition = if (isScrubbing) (scrubProgress * duration).toLong() else state.positionMs
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isScrubbing) {
+                actions.onScrubbingChanged(false)
+            }
+        }
+    }
+
     Row(
         modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            text = formatTime(state.positionMs),
+            text = formatTime(displayPosition),
             color = Color.White.copy(alpha = 0.8f),
             fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             modifier = Modifier.width(44.dp),
             textAlign = TextAlign.Center,
         )
-
-        val duration = state.durationMs.coerceAtLeast(1L)
-        val progress = (state.positionMs.toFloat() / duration).coerceIn(0f, 1f)
-        val bufferedProgress = (state.bufferedPositionMs.toFloat() / duration).coerceIn(0f, 1f)
 
         Box(
             modifier = Modifier
@@ -829,8 +863,23 @@ private fun PlayerTimeline(
         ) {
             TimelineTrack(bufferedProgress = bufferedProgress, modifier = Modifier.fillMaxWidth())
             Slider(
-                value = progress,
-                onValueChange = { actions.onSeekTo((it * duration).toLong()) },
+                value = displayProgress,
+                enabled = state.durationMs > 0L,
+                onValueChange = {
+                    if (!isScrubbing) {
+                        isScrubbing = true
+                        actions.onScrubbingChanged(true)
+                    }
+                    scrubProgress = it
+                },
+                onValueChangeFinished = {
+                    if (isScrubbing) {
+                        val target = (scrubProgress * duration).toLong()
+                        isScrubbing = false
+                        actions.onScrubbingChanged(false)
+                        actions.onSeekTo(target)
+                    }
+                },
                 colors = SliderDefaults.colors(
                     thumbColor = Color.White,
                     activeTrackColor = AccentPurple,
@@ -844,7 +893,7 @@ private fun PlayerTimeline(
 
         var remainingTimeMode by remember { mutableStateOf(false) }
         val rightTimeText = if (remainingTimeMode) {
-            "-" + formatTime((state.durationMs - state.positionMs).coerceAtLeast(0L))
+            "-" + formatTime((state.durationMs - displayPosition).coerceAtLeast(0L))
         } else {
             formatTime(state.durationMs)
         }
@@ -876,7 +925,15 @@ private fun ModernTimeline(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubProgress by remember { mutableFloatStateOf(liveProgress) }
     val displayProgress = if (isScrubbing) scrubProgress else liveProgress
-    val displayPosition = (displayProgress * duration).toLong()
+    val displayPosition = if (isScrubbing) (displayProgress * duration).toLong() else state.positionMs
+
+    DisposableEffect(Unit) {
+        onDispose {
+            if (isScrubbing) {
+                actions.onScrubbingChanged(false)
+            }
+        }
+    }
 
     val step = remember(duration) {
         when {
@@ -914,10 +971,13 @@ private fun ModernTimeline(
                 )
                 Slider(
                     value = displayProgress,
+                    enabled = state.durationMs > 0L,
                     onValueChange = {
-                        isScrubbing = true
+                        if (!isScrubbing) {
+                            isScrubbing = true
+                            actions.onScrubbingChanged(true)
+                        }
                         scrubProgress = it
-                        actions.onSeekTo((it * duration).toLong())
 
                         val currentStep = ((it * duration).toLong()) / step
                         if (currentStep != lastTriggeredStep) {
@@ -928,7 +988,12 @@ private fun ModernTimeline(
                         }
                     },
                     onValueChangeFinished = {
-                        isScrubbing = false
+                        if (isScrubbing) {
+                            val target = (scrubProgress * duration).toLong()
+                            isScrubbing = false
+                            actions.onScrubbingChanged(false)
+                            actions.onSeekTo(target)
+                        }
                     },
                     colors = SliderDefaults.colors(
                         thumbColor = Color.Transparent,

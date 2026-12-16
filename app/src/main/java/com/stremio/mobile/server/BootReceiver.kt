@@ -3,10 +3,12 @@ package com.stremio.mobile.server
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import timber.log.Timber
 import com.stremio.mobile.MainApplication
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 class BootReceiver : BroadcastReceiver() {
@@ -18,9 +20,10 @@ class BootReceiver : BroadcastReceiver() {
             if (autoStart) {
                 Timber.d("Auto-start on boot is enabled, starting server...")
                 val pendingResult = goAsync()
-                CoroutineScope(Dispatchers.IO).launch {
+                val allowFgs = Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM
+                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                     try {
-                        app.container.serverController.start()
+                        app.container.serverController.start(allowForegroundService = allowFgs)
                     } catch (e: Exception) {
                         Timber.e(e, "Failed to auto-start server on boot")
                     } finally {

@@ -7,7 +7,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import com.stremio.mobile.MainActivity
@@ -16,23 +18,37 @@ import com.stremio.mobile.data.model.DownloadStatus
 import com.stremio.mobile.data.model.formatBytesHuman
 import com.stremio.mobile.data.model.formatEtaHuman
 import com.stremio.mobile.data.model.formatSpeedHuman
+import timber.log.Timber
 
 class OfflineDownloadService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private val queueManager: DownloadQueueManager
         get() = (application as MainApplication).container.downloadQueueManager
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isInForeground = false
+    @Volatile
+    private var isDestroyed = false
 
     override fun onCreate() {
         super.onCreate()
+        isDestroyed = false
         ensureNotificationChannel()
         queueManager.setNotificationUpdateListener {
-            updateOrStopNotification()
+            mainHandler.post {
+                if (!isDestroyed) {
+                    updateOrStopNotification(startedForeground = false)
+                }
+            }
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        when (intent.action) {
             ACTION_PAUSE_ALL -> {
                 queueManager.pauseAllDownloads()
             }
@@ -46,23 +62,55 @@ class OfflineDownloadService : Service() {
                 intent.getStringExtra(EXTRA_VIDEO_ID)?.let { queueManager.deleteDownload(it) }
             }
         }
-        updateOrStopNotification()
-        return START_STICKY
+        val startedForeground = intent.getBooleanExtra(EXTRA_STARTED_FOREGROUND, false)
+        updateOrStopNotification(startedForeground = startedForeground, startId = startId)
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Timber.w("OfflineDownloadService timed out (fgsType=%d); pausing downloads", fgsType)
+        queueManager.pauseAllDownloads()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        isInForeground = false
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
+        isDestroyed = true
+        mainHandler.removeCallbacksAndMessages(null)
         queueManager.setNotificationUpdateListener(null)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        isInForeground = false
         super.onDestroy()
     }
 
-    private fun updateOrStopNotification() {
+    private fun updateOrStopNotification(
+        startedForeground: Boolean = false,
+        startId: Int? = null,
+    ) {
+        if (isDestroyed) return
         val allItems = queueManager.downloadsFlow.value
-        val activeItems = allItems.filter { it.status == DownloadStatus.DOWNLOADING || it.status == DownloadStatus.QUEUED }
+        val activeItems = allItems.filter { item ->
+            item.status == DownloadStatus.DOWNLOADING ||
+                (item.status == DownloadStatus.QUEUED && !queueManager.isWaitingForWifiOnly())
+        }
 
         if (activeItems.isEmpty()) {
+            if (startedForeground && !isInForeground) {
+                val placeholder = NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setContentTitle("Preparing offline downloads…")
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .build()
+                runCatching {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, placeholder, foregroundServiceType())
+                    isInForeground = true
+                }
+            }
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            isInForeground = false
+            if (startId != null) stopSelf(startId) else stopSelf()
             return
         }
 
@@ -137,8 +185,13 @@ class OfflineDownloadService : Service() {
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Cancel", cancelIntent)
             .build()
 
-        runCatching {
+        try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, foregroundServiceType())
+            isInForeground = true
+        } catch (e: Exception) {
+            Timber.e(e, "Failed to start OfflineDownloadService in foreground")
+            isInForeground = false
+            if (startId != null) stopSelf(startId) else stopSelf()
         }
     }
 
@@ -169,6 +222,7 @@ class OfflineDownloadService : Service() {
         const val ACTION_PAUSE_ITEM = "com.stremio.mobile.download.ACTION_PAUSE_ITEM"
         const val ACTION_CANCEL_ITEM = "com.stremio.mobile.download.ACTION_CANCEL_ITEM"
         const val EXTRA_VIDEO_ID = "com.stremio.mobile.download.EXTRA_VIDEO_ID"
+        const val EXTRA_STARTED_FOREGROUND = "com.stremio.mobile.download.EXTRA_STARTED_FOREGROUND"
 
         private const val CHANNEL_ID = "offline_downloads"
         private const val NOTIFICATION_ID = 11471

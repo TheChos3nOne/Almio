@@ -10,6 +10,7 @@ import com.stremio.core.runtime.RuntimeEvent
 import com.stremio.core.runtime.msg.Event
 import com.stremio.mobile.core.CoreStream
 import com.stremio.mobile.core.StremioCore
+import com.stremio.mobile.core.extensions.use
 import com.stremio.mobile.core.utils.parseStreamDescription
 import com.stremio.mobile.data.model.*
 import com.stremio.mobile.data.repository.*
@@ -45,19 +46,25 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -178,15 +185,22 @@ class MainViewModel(
     private var nextVideoJob: Job? = null
     private var subtitleObserverJob: Job? = null
     private var lastPlayedOption: StreamOption? = null
+    private val failedStreamKeys = java.util.Collections.synchronizedSet(mutableSetOf<String>())
     private var dismissedNextVideoId: String? = null
     private var lastTimeReportMs = 0L
     private var noSeedsPollJob: Job? = null
     private var unhealthySinceMs: Long? = null
     private val hasSavedAccount = MutableStateFlow(!authRepository.getSavedAuthKey().isNullOrBlank())
+    private val showAuthFlow = MutableStateFlow(false)
     private var activeOfflineDownload: DownloadItemEntity? = null
     private var smartNextEpisodeTriggeredForVideoId: String? = null
     private var cachedSeriesEpisodesJson: String? = null
+    private var seasonPreviewJob: Job? = null
     private var seasonDownloadJob: Job? = null
+    private val episodeDownloadJobs = mutableMapOf<String, Job>()
+    private var updateDownloadJob: Job? = null
+    private var updateCheckJob: Job? = null
+    private var lastHandledIntentUri: String? = null
 
     @Suppress("UNCHECKED_CAST")
     val uiState: StateFlow<MainUiState> = combine(
@@ -256,6 +270,7 @@ class MainViewModel(
             downloadQueueManager.smartAutoDeleteWatchedFlow,
             downloadQueueManager.smartDownloadNextEpisodeFlow,
             searchHistory,
+            showAuthFlow,
         )
     ) { values ->
         MainUiState(
@@ -327,6 +342,7 @@ class MainViewModel(
             smartAutoDeleteWatched = values[62] as Boolean,
             smartDownloadNextEpisode = values[63] as Boolean,
             searchHistory = values[64] as List<String>,
+            showAuthFlow = values[65] as Boolean,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -349,6 +365,11 @@ class MainViewModel(
         restoreCoreSession()
 
         startServer() // Always start the streaming server on app startup
+
+        viewModelScope.launch {
+            delay(2_000L)
+            maybeAutoCheckForUpdates()
+        }
 
         viewModelScope.launch {
             while (true) {
@@ -380,8 +401,9 @@ class MainViewModel(
         viewModelScope.launch {
             authRepository.getAccountStateFlow().collect { accountState ->
                 account.value = accountState
-                isRestoringSession.value = false
                 if (accountState.isAuthenticated && accountState.authKey != null) {
+                    isRestoringSession.value = false
+                    showAuthFlow.value = false
                     authInFlight = false
                     authRepository.saveAuthKeyAndEmail(accountState.authKey, accountState.email ?: "")
                     hasSavedAccount.value = true
@@ -478,15 +500,17 @@ class MainViewModel(
                 val settingsObj = withContext(Dispatchers.IO) {
                     try {
                         val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                        connection.requestMethod = "GET"
-                        connection.connectTimeout = 3000
-                        connection.readTimeout = 3000
-                        connection.setRequestProperty("Accept", "application/json")
-                        if (connection.responseCode == 200) {
-                            val body = connection.inputStream.bufferedReader().use { it.readText() }
-                            JSONObject(body).optJSONObject("values")
-                        } else {
-                            null
+                        connection.use { conn ->
+                            conn.requestMethod = "GET"
+                            conn.connectTimeout = 3000
+                            conn.readTimeout = 3000
+                            conn.setRequestProperty("Accept", "application/json")
+                            if (conn.responseCode == 200) {
+                                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                                JSONObject(body).optJSONObject("values")
+                            } else {
+                                null
+                            }
                         }
                     } catch (e: Exception) {
                         Timber.e(e, "Failed to fetch settings directly from server")
@@ -518,7 +542,6 @@ class MainViewModel(
                     )
                     serverSettings.value = newSettings
                     isSeedingEnabled.value = settingsObj.optBoolean("seedingEnabled", true)
-                    core.updateStreamingServerSettings(newSettings)
                 }
             }
         }
@@ -598,12 +621,11 @@ class MainViewModel(
     fun updateStreamingServerSettings(newSettings: com.stremio.core.models.StreamingServer.Settings) {
         viewModelScope.launch {
             serverSettings.value = newSettings
-            core.updateStreamingServerSettings(newSettings)
 
             val currentState = serverController.state.value
             if (currentState is StreamingServerState.Ready) {
                 val url = "${currentState.baseUrl}/settings"
-                withContext(Dispatchers.IO) {
+                val posted = withContext(Dispatchers.IO) {
                     try {
                         val payloadObj = JSONObject().apply {
                             put("appPath", newSettings.appPath)
@@ -623,27 +645,37 @@ class MainViewModel(
                         }
 
                         val connection = java.net.URL(url).openConnection() as java.net.HttpURLConnection
-                        connection.requestMethod = "POST"
-                        connection.connectTimeout = 3000
-                        connection.readTimeout = 3000
-                        connection.doOutput = true
-                        connection.setRequestProperty("Content-Type", "application/json")
-                        connection.setRequestProperty("Accept", "application/json")
+                        connection.use { conn ->
+                            conn.requestMethod = "POST"
+                            conn.connectTimeout = 3000
+                            conn.readTimeout = 3000
+                            conn.doOutput = true
+                            conn.setRequestProperty("Content-Type", "application/json")
+                            conn.setRequestProperty("Accept", "application/json")
 
-                        connection.outputStream.use { os ->
-                            os.write(payloadObj.toString().toByteArray(Charsets.UTF_8))
-                        }
+                            conn.outputStream.use { os ->
+                                os.write(payloadObj.toString().toByteArray(Charsets.UTF_8))
+                            }
 
-                        val responseCode = connection.responseCode
-                        if (responseCode == 200) {
-                            Timber.d("Successfully updated settings directly on server")
-                        } else {
-                            Timber.e("Failed to update settings directly on server: response code %d", responseCode)
+                            val responseCode = conn.responseCode
+                            if (responseCode == 200) {
+                                Timber.d("Successfully updated settings directly on server")
+                                true
+                            } else {
+                                Timber.e("Failed to update settings directly on server: response code %d", responseCode)
+                                false
+                            }
                         }
                     } catch (e: Exception) {
                         Timber.e(e, "Error posting settings to server")
+                        false
                     }
                 }
+                if (posted) {
+                    core.reloadStreamingServer()
+                }
+            } else {
+                core.updateStreamingServerSettings(newSettings)
             }
         }
     }
@@ -676,8 +708,13 @@ class MainViewModel(
             if (intent != null) {
                 val componentName = intent.component
                 val mainIntent = Intent.makeRestartActivityTask(componentName)
-                appContext.startActivity(mainIntent)
-                Runtime.getRuntime().exit(0)
+                val restarted = runCatching {
+                    appContext.startActivity(mainIntent)
+                    true
+                }.getOrDefault(false)
+                if (restarted) {
+                    Runtime.getRuntime().exit(0)
+                }
             }
         }
     }
@@ -728,7 +765,8 @@ class MainViewModel(
     }
 
     fun checkForUpdates(manual: Boolean) {
-        viewModelScope.launch {
+        if (updateCheckJob?.isActive == true || _updateState.value is UpdateState.Downloading) return
+        updateCheckJob = viewModelScope.launch {
             if (!manual) {
                 if (!isAutoUpdateEnabled.value) return@launch
                 val lastCheckMs = authRepository.getLastUpdateCheckMs()
@@ -795,7 +833,13 @@ class MainViewModel(
     }
 
     fun downloadAndInstallUpdate(info: UpdateInfo) {
-        viewModelScope.launch {
+        if (updateDownloadJob?.isActive == true || _updateState.value is UpdateState.Downloading) return
+        _updateState.value = UpdateState.Downloading(
+            bytesRead = 0L,
+            totalBytes = null,
+            progress = null,
+        )
+        updateDownloadJob = viewModelScope.launch {
             runCatching {
                 val file = updateRepository.download(info) { bytesRead, totalBytes ->
                     _updateState.value = UpdateState.Downloading(
@@ -861,16 +905,12 @@ class MainViewModel(
 
     fun setGlobalUiStyle(value: String) {
         authRepository.setGlobalUiStyle(value)
-        globalUiStyle.value = if (value == "modern") "modern" else "classic"
+        globalUiStyle.value = authRepository.getGlobalUiStyle()
     }
 
     fun setPlayerUiStyle(value: String) {
         authRepository.setPlayerUiStyle(value)
-        playerUiStyle.value = when (value) {
-            "classic" -> "classic"
-            "modern" -> "modern"
-            else -> "global"
-        }
+        playerUiStyle.value = authRepository.getPlayerUiStyle()
     }
 
     fun setGlassEffectsMode(value: String) {
@@ -955,10 +995,37 @@ class MainViewModel(
             }
             isRestoringSession.value = true
             viewModelScope.launch {
-                val result = withTimeoutOrNull(5000) {
-                    runCatching { authRepository.loginWithToken(authKey) }
-                }
-                if (result == null || result.isFailure) {
+                try {
+                    val authError = withTimeoutOrNull(5_000L) {
+                        val outcomeDeferred = async(start = CoroutineStart.UNDISPATCHED) {
+                            merge(
+                                authRepository.getAccountStateFlow()
+                                    .filter { it.isAuthenticated }
+                                    .map { null as String? },
+                                core.events.mapNotNull { runtimeEvent ->
+                                    val inner = runtimeEvent.event
+                                    if (inner is RuntimeEvent.Event.CoreEvent && inner.value.type is Event.Type.Error) {
+                                        (inner.value.type as Event.Type.Error).value.error.ifBlank { "Session expired" }
+                                    } else {
+                                        null
+                                    }
+                                },
+                            ).first()
+                        }
+                        if (!authRepository.isAuthenticated()) {
+                            runCatching { authRepository.loginWithToken(authKey) }
+                        }
+                        outcomeDeferred.await()
+                    }
+                    if (authError != null &&
+                        watchProgressSyncManager.isOnlineFlow.value &&
+                        !authRepository.isAuthenticated()
+                    ) {
+                        authRepository.clearSavedSession()
+                        hasSavedAccount.value = false
+                        account.value = AccountUiState(error = authError)
+                    }
+                } finally {
                     isRestoringSession.value = false
                 }
             }
@@ -1061,10 +1128,18 @@ class MainViewModel(
                 if (currentReq != null && (discover.selected?.request == currentReq)) {
                     val items = catalogRepository.extractDiscoverItems(discover)
                     val isLoading = discover.catalog.pages.any { it.content is com.stremio.core.models.LoadablePage.Content.Loading || it.content == null }
+                    val error = if (items.isEmpty() && !isLoading) {
+                        discover.catalog.pages.mapNotNull {
+                            (it.content as? com.stremio.core.models.LoadablePage.Content.Error)?.value?.message
+                        }.firstOrNull()
+                    } else {
+                        null
+                    }
                     discoverCatalog.value = CatalogShelf(
                         title = discoverCatalogTitle.value ?: "Discover",
                         items = items,
                         isLoading = isLoading,
+                        error = error,
                         seeAllRequest = currentReq
                     )
                 }
@@ -1086,8 +1161,13 @@ class MainViewModel(
     }
 
     fun openDiscoverCatalog(request: com.stremio.core.types.addon.ResourceRequest, title: String) {
-        if (isSearchOpen.value && searchQuery.value.trim().length >= 2) {
-            recordSearchHistory(searchQuery.value)
+        if (isSearchOpen.value) {
+            if (searchQuery.value.trim().length >= 2) {
+                recordSearchHistory(searchQuery.value)
+            }
+            searchJob?.cancel()
+            searchJob = null
+            isSearchOpen.value = false
         }
         isDiscoverSeeAll.value = true
         discoverCatalogRequest.value = request
@@ -1107,6 +1187,7 @@ class MainViewModel(
 
     fun openStreams(item: CatalogItem) {
         streamsJob?.cancel()
+        failedStreamKeys.clear()
         if (item.type != "series") {
             val completedOffline = downloadQueueManager.getCompletedDownload(item.id)
             if (completedOffline != null && !watchProgressSyncManager.isOnlineFlow.value) {
@@ -1137,15 +1218,17 @@ class MainViewModel(
             runCatching { startServerInternal() }
 
             val videoId = if (isSeries) item.continueWatchingVideoId else null
+            var latestOptions: List<StreamOption> = emptyList()
             val matchedOption = runCatching {
-                withTimeoutOrNull(30_000) {
-                    catalogRepository.getMetaDetailsFlow(
-                        type = item.type,
-                        id = item.id,
-                        videoId = videoId,
-                        guessStreamPath = !isSeries,
-                    )
-                        .map { details ->
+                withTimeoutOrNull(10_000L) {
+                    var found: StreamOption? = null
+                    val collector = launch {
+                        catalogRepository.getMetaDetailsFlow(
+                            type = item.type,
+                            id = item.id,
+                            videoId = videoId,
+                            guessStreamPath = !isSeries,
+                        ).collect { details ->
                             if (isSeries && videoId != null) {
                                 episodeDisplayInfo(details, videoId)?.let { episode ->
                                     streams.value = streams.value.copy(
@@ -1154,15 +1237,36 @@ class MainViewModel(
                                     )
                                 }
                             }
-                            catalogRepository.extractStreams(details)
+                            val options = catalogRepository.extractStreams(details, expectedVideoId = videoId)
                                 .mapIndexed { index, coreStream -> buildStreamOption(index, coreStream) }
-                                .firstOrNull { rememberedSelection.matches(it) }
+                            if (options.isNotEmpty()) {
+                                latestOptions = options
+                            }
+                            val match = options.firstOrNull { rememberedSelection.matches(it) }
+                            if (match != null) {
+                                found = match
+                                cancel()
+                            } else {
+                                val allDone = details.streams.isNotEmpty() &&
+                                    details.streams.none { it.content is com.stremio.core.models.LoadableStreams.Content.Loading }
+                                if (allDone) {
+                                    found = null
+                                    cancel()
+                                }
+                            }
                         }
-                        .first { it != null }
+                    }
+                    try {
+                        collector.join()
+                    } finally {
+                        collector.cancel()
+                    }
+                    found
                 }
             }.getOrNull()
 
             if (matchedOption != null) {
+                streams.value = streams.value.copy(streams = latestOptions)
                 playStream(matchedOption)
             } else {
                 streams.value = StreamsUiState()
@@ -1183,32 +1287,59 @@ class MainViewModel(
 
     private fun launchStreamsMenuJob(item: CatalogItem, forDownloadMode: Boolean = false): Job {
         val isSeries = item.type == "series"
-        val offlineEpisodes = if (isSeries) parseOfflineEpisodesForSeries(item.id) else emptyList()
-        val offlineSeasons = offlineEpisodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+        val isOnline = watchProgressSyncManager.isOnlineFlow.value
+        val downloadedForSeries = if (isSeries) {
+            downloadQueueManager.downloadsFlow.value.filter { it.metaId == item.id }
+        } else {
+            emptyList()
+        }
+        val initialSeasons = downloadedForSeries.mapNotNull { it.season }.filter { it > 0 }.distinct().sorted()
         val savedSeason = if (isSeries) getSavedSelectedSeason(item.id) else null
-        val initialSeason = savedSeason?.takeIf { offlineSeasons.isEmpty() || offlineSeasons.contains(it) }
-            ?: offlineSeasons.firstOrNull()
+        val initialSeason = savedSeason?.takeIf { initialSeasons.isEmpty() || initialSeasons.contains(it) }
+            ?: initialSeasons.firstOrNull()
 
         streams.value = StreamsUiState(
             forItem = item,
             isOpen = true,
-            isLoading = offlineEpisodes.isEmpty() && watchProgressSyncManager.isOnlineFlow.value,
+            isLoading = isOnline,
             isSeries = isSeries,
-            episodes = offlineEpisodes,
-            seasons = offlineSeasons,
+            seasons = initialSeasons,
             selectedSeason = initialSeason,
             forDownloadMode = forDownloadMode,
-            error = if (!isSeries && !watchProgressSyncManager.isOnlineFlow.value) {
+            error = if (!isSeries && !isOnline) {
                 "Device is offline. Connect to the internet to browse remote streams."
-            } else if (isSeries && offlineEpisodes.isEmpty() && !watchProgressSyncManager.isOnlineFlow.value) {
-                "No offline episodes found for this series."
             } else {
                 null
             },
         )
 
         return viewModelScope.launch {
-            if (!watchProgressSyncManager.isOnlineFlow.value) {
+            val offlineEpisodes = if (isSeries) {
+                withContext(Dispatchers.IO) { parseOfflineEpisodesForSeries(item.id) }
+            } else {
+                emptyList()
+            }
+            if (isSeries && offlineEpisodes.isNotEmpty() && streams.value.isOpen && streams.value.forItem?.id == item.id) {
+                val offlineSeasons = offlineEpisodes.map { it.season }.filter { it > 0 }.distinct().sorted()
+                val chosenSeason = streams.value.selectedSeason
+                    ?: savedSeason?.takeIf { offlineSeasons.isEmpty() || offlineSeasons.contains(it) }
+                    ?: offlineSeasons.firstOrNull()
+                if (streams.value.episodes.isEmpty()) {
+                    streams.value = streams.value.copy(
+                        episodes = offlineEpisodes,
+                        seasons = offlineSeasons,
+                        selectedSeason = chosenSeason,
+                        isLoading = isOnline,
+                    )
+                }
+            }
+            if (!isOnline) {
+                if (isSeries && offlineEpisodes.isEmpty() && streams.value.isOpen && streams.value.forItem?.id == item.id) {
+                    streams.value = streams.value.copy(
+                        isLoading = false,
+                        error = "No offline episodes found for this series.",
+                    )
+                }
                 return@launch
             }
             runCatching { startServerInternal() }
@@ -1219,7 +1350,9 @@ class MainViewModel(
                         .collect { details ->
                             val videos = catalogRepository.extractVideos(details)
                             if (videos.isNotEmpty()) {
-                                val cachedMeta = downloadQueueManager.database.getMediaMeta(item.id)
+                                val cachedMeta = withContext(Dispatchers.IO) {
+                                    downloadQueueManager.database.getMediaMeta(item.id)
+                                }
                                 val cachedWatchedIds = cachedMeta?.episodes.orEmpty()
                                     .filter { it.watched }
                                     .map { it.videoId }
@@ -1249,11 +1382,10 @@ class MainViewModel(
                                         isCurrent = video.currentVideo,
                                     )
                                 }
-                                val savedSeason = getSavedSelectedSeason(item.id)
                                 val chosenSeason = streams.value.selectedSeason
                                     ?: savedSeason?.takeIf { seasons.contains(it) }
                                     ?: defaultSeason
-                                if (streams.value.isOpen) {
+                                if (streams.value.isOpen && streams.value.forItem?.id == item.id) {
                                     streams.value = streams.value.copy(
                                         isLoading = false,
                                         episodes = episodes,
@@ -1265,8 +1397,12 @@ class MainViewModel(
                             }
                         }
                 }
-                withTimeoutOrNull(15_000) { collector.join() }
-                if (streams.value.isOpen && streams.value.isLoading) {
+                try {
+                    withTimeoutOrNull(15_000) { collector.join() }
+                } finally {
+                    collector.cancel()
+                }
+                if (streams.value.isOpen && streams.value.forItem?.id == item.id && streams.value.isLoading) {
                     streams.value = streams.value.copy(
                         isLoading = false,
                         error = if (streams.value.episodes.isEmpty()) "No episodes found." else null,
@@ -1279,7 +1415,7 @@ class MainViewModel(
                             val options = catalogRepository.extractStreams(details).mapIndexed { index, coreStream ->
                                 buildStreamOption(index, coreStream)
                             }
-                            if (streams.value.isOpen) {
+                            if (streams.value.isOpen && streams.value.forItem?.id == item.id) {
                                 streams.value = streams.value.copy(
                                     streams = options,
                                     releaseDateLabel = movieReleaseDate(details),
@@ -1288,8 +1424,12 @@ class MainViewModel(
                             }
                         }
                 }
-                withTimeoutOrNull(30_000) { collector.join() }
-                if (streams.value.isOpen && streams.value.isLoading) {
+                try {
+                    withTimeoutOrNull(30_000) { collector.join() }
+                } finally {
+                    collector.cancel()
+                }
+                if (streams.value.isOpen && streams.value.forItem?.id == item.id && streams.value.isLoading) {
                     streams.value = streams.value.copy(
                         isLoading = false,
                         error = if (streams.value.streams.isEmpty()) "No streams found. Install a stream addon to watch." else null,
@@ -1301,6 +1441,7 @@ class MainViewModel(
 
     fun selectEpisode(episode: EpisodeOption) {
         val item = streams.value.forItem ?: return
+        failedStreamKeys.clear()
         val completedOffline = downloadQueueManager.getCompletedDownload(episode.videoId)
         if (!streams.value.forDownloadMode &&
             completedOffline != null &&
@@ -1328,10 +1469,11 @@ class MainViewModel(
             val collector = launch {
                 catalogRepository.getMetaDetailsFlow(type = item.type, id = item.id, videoId = episode.videoId, guessStreamPath = false)
                     .collect { details ->
-                        val options = catalogRepository.extractStreams(details).mapIndexed { index, coreStream ->
-                            buildStreamOption(index, coreStream)
-                        }
-                        if (streams.value.isOpen) {
+                        val options = catalogRepository.extractStreams(details, expectedVideoId = episode.videoId)
+                            .mapIndexed { index, coreStream ->
+                                buildStreamOption(index, coreStream)
+                            }
+                        if (streams.value.isOpen && streams.value.forItem?.id == item.id && streams.value.selectedVideoId == episode.videoId) {
                             streams.value = streams.value.copy(
                                 streams = options,
                                 isLoading = options.isEmpty(),
@@ -1339,8 +1481,12 @@ class MainViewModel(
                         }
                     }
             }
-            withTimeoutOrNull(30_000) { collector.join() }
-            if (streams.value.isOpen && streams.value.isLoading) {
+            try {
+                withTimeoutOrNull(30_000) { collector.join() }
+            } finally {
+                collector.cancel()
+            }
+            if (streams.value.isOpen && streams.value.forItem?.id == item.id && streams.value.selectedVideoId == episode.videoId && streams.value.isLoading) {
                 streams.value = streams.value.copy(
                     isLoading = false,
                     error = if (streams.value.streams.isEmpty()) "No streams found. Install a stream addon to watch." else null,
@@ -1379,11 +1525,19 @@ class MainViewModel(
     }
 
     fun backToEpisodes() {
+        streamsJob?.cancel()
+        streamsJob = null
+        failedStreamKeys.clear()
         streams.value = streams.value.copy(
             selectedVideoId = null,
             selectedEpisodeLabel = null,
             releaseDateLabel = null,
             streams = emptyList(),
+            selectedProvider = null,
+            isLoading = false,
+            isResolving = false,
+            forDownloadMode = false,
+            promptTorrentFamilyNotice = false,
             error = null,
         )
     }
@@ -1473,10 +1627,11 @@ class MainViewModel(
             else -> coreStream.stream.thumbnail
         }
         val parsed = parseStreamDescription(rawDescription)
-        val quality = coreStream.stream.name?.let { name ->
-            val resolutions = listOf("2160p", "4k", "1080p", "720p", "480p")
+        val rawQuality = coreStream.stream.name?.let { name ->
+            val resolutions = listOf("2160p", "4k", "uhd", "1080p", "fhd", "720p", "480p")
             resolutions.firstOrNull { name.contains(it, ignoreCase = true) }
         }
+        val quality = normalizeQuality(rawQuality) ?: normalizeQuality(parsed.cleanDescription)
         return StreamOption(
             key = "$index-${coreStream.addonTitle}-${coreStream.stream.name ?: ""}-${rawDescription ?: ""}",
             name = coreStream.stream.name?.takeIf { it.isNotBlank() } ?: coreStream.addonTitle,
@@ -1494,6 +1649,9 @@ class MainViewModel(
     fun closeStreams() {
         streamsJob?.cancel()
         streamsJob = null
+        seasonPreviewJob?.cancel()
+        seasonPreviewJob = null
+        failedStreamKeys.clear()
         streams.value = StreamsUiState()
     }
 
@@ -1522,6 +1680,18 @@ class MainViewModel(
         return capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
     }
 
+    private fun resetPlaybackTransientState() {
+        activeOfflineDownload = null
+        smartNextEpisodeTriggeredForVideoId = null
+        nextVideo.value = null
+        showNextVideoPopup.value = false
+        dismissedNextVideoId = null
+        lastTimeReportMs = 0L
+        showNoSeedsBanner.value = false
+        noSeedsReason.value = null
+        unhealthySinceMs = null
+    }
+
     private fun proceedWithPlayback(option: StreamOption) {
         playJob?.cancel()
         subtitleObserverJob?.cancel()
@@ -1540,6 +1710,8 @@ class MainViewModel(
                             )
                         )
                         streams.value = streams.value.copy(
+                            isOpen = streams.value.isOpen || streams.value.forItem != null,
+                            isLoading = false,
                             isResolving = false,
                             error = errorMsg,
                         )
@@ -1559,7 +1731,12 @@ class MainViewModel(
                         "error_message" to "Could not resolve a playable stream."
                     )
                 )
-                streams.value = streams.value.copy(isResolving = false, error = "Could not resolve a playable stream.")
+                streams.value = streams.value.copy(
+                    isOpen = streams.value.isOpen || streams.value.forItem != null,
+                    isLoading = false,
+                    isResolving = false,
+                    error = "Could not resolve a playable stream.",
+                )
                 return@launch
             }
             com.posthog.PostHog.capture(
@@ -1572,15 +1749,7 @@ class MainViewModel(
             )
             rememberLocalStreamSelection(option)
             lastPlayedOption = option
-            activeOfflineDownload = null
-            smartNextEpisodeTriggeredForVideoId = null
-            nextVideo.value = null
-            showNextVideoPopup.value = false
-            dismissedNextVideoId = null
-            lastTimeReportMs = 0L
-            showNoSeedsBanner.value = false
-            noSeedsReason.value = null
-            unhealthySinceMs = null
+            resetPlaybackTransientState()
             streams.value = streams.value.copy(isResolving = false, isOpen = false)
             playerOpen.value = true
             observeAddonSubtitlesForPlayback()
@@ -1634,13 +1803,10 @@ class MainViewModel(
         subtitleObserverJob = null
         noSeedsPollJob?.cancel()
         noSeedsPollJob = null
-        activeOfflineDownload = null
+        failedStreamKeys.clear()
+        resetPlaybackTransientState()
         playbackRepository.release()
         playerOpen.value = false
-        nextVideo.value = null
-        showNextVideoPopup.value = false
-        showNoSeedsBanner.value = false
-        noSeedsReason.value = null
 
         lastServerActivityMs = 0L
         viewModelScope.launch {
@@ -1654,7 +1820,7 @@ class MainViewModel(
         unhealthySinceMs = null
         val source = option.core.stream.source
         if (source !is com.stremio.core.types.resource.Stream.Source.Tramvai) return
-        val infoHash = source.value.infoHash
+        val infoHash = source.value.infoHash.trim().lowercase()
         val fileIndex = source.value.fileIdx ?: StremioCore.STREAMING_SERVER_AUTO_FILE_INDEX
 
         noSeedsPollJob = viewModelScope.launch {
@@ -1663,7 +1829,7 @@ class MainViewModel(
                 // Local JNI/HTTP roundtrip to the on-device streaming server; comfortably finishes well under this.
                 delay(800)
                 val stats = playbackRepository.getStreamStatistics()
-                if (stats != null && stats.infoHash == infoHash) {
+                if (stats != null && stats.infoHash.equals(infoHash, ignoreCase = true)) {
                     val tooFewSeeds = stats.peers < minSeedsThreshold.value
                     val tooSlow = minDownloadSpeedBps.value > 0 && stats.downloadSpeed < minDownloadSpeedBps.value
                     val isNearComplete = stats.streamProgress >= 0.95
@@ -1690,7 +1856,10 @@ class MainViewModel(
     /** Switches to the best remaining candidate stream, ranked by seeds then closeness to the preferred quality. Returns false if there was nothing else to try. */
     fun playNextBestStream(): Boolean {
         val current = lastPlayedOption
-        val candidates = streams.value.streams.filter { it.key != current?.key }
+        current?.key?.let { failedStreamKeys.add(it) }
+        val candidates = streams.value.streams.filter {
+            it.key != current?.key && it.key !in failedStreamKeys
+        }
         val best = candidates.sortedWith(
             compareByDescending<StreamOption> { parseSeedCount(it.seeds) }
                 .thenByDescending { qualityScore(it.quality, preferredQuality.value) }
@@ -1735,6 +1904,10 @@ class MainViewModel(
         }
 
         val notificationDurationMs = profileSettings.value?.nextVideoNotificationDuration ?: return
+        if (notificationDurationMs <= 0L) {
+            showNextVideoPopup.value = false
+            return
+        }
         val remainingMs = durationMs - positionMs
         showNextVideoPopup.value = remainingMs in 0..notificationDurationMs && dismissedNextVideoId != next.id
     }
@@ -1783,14 +1956,37 @@ class MainViewModel(
                 smartNextEpisodeTriggeredForVideoId = offlineItem.videoId
                 maybeAutoDownloadNextEpisode(offlineItem)
             }
-            val nextOffline = findNextDownloadedEpisode(offlineItem)
-            if (profileSettings.value?.bingeWatching == true && nextOffline != null) {
-                playOfflineDownload(nextOffline)
-                return
+        }
+        if (partySyncController.isInRoom() && !partySyncController.isHostInRoom()) {
+            return
+        }
+        if (offlineItem != null && validPlaybackReached) {
+            viewModelScope.launch {
+                val nextOffline = findNextDownloadedEpisode(offlineItem)
+                if (profileSettings.value?.bingeWatching == true && nextOffline != null) {
+                    playOfflineDownload(nextOffline)
+                    return@launch
+                }
+                val nextOnline = nextVideo.value
+                if (profileSettings.value?.bingeWatching == true &&
+                    nextOnline != null &&
+                    streams.value.forItem != null &&
+                    watchProgressSyncManager.isOnlineFlow.value
+                ) {
+                    playNextVideo(nextOnline)
+                } else {
+                    closePlayer()
+                }
             }
+            return
         }
         val next = nextVideo.value
-        if (validPlaybackReached && profileSettings.value?.bingeWatching == true && next != null) {
+        if (validPlaybackReached &&
+            profileSettings.value?.bingeWatching == true &&
+            next != null &&
+            streams.value.forItem != null &&
+            watchProgressSyncManager.isOnlineFlow.value
+        ) {
             playNextVideo(next)
         } else {
             closePlayer()
@@ -1799,9 +1995,14 @@ class MainViewModel(
 
     /** Plays [video] next: re-resolves its streams and auto-picks one, skipping the streams sheet. */
     fun playNextVideo(video: com.stremio.core.types.resource.Video) {
-        val item = streams.value.forItem ?: return
+        val item = streams.value.forItem
+        if (item == null) {
+            closePlayer()
+            return
+        }
         playbackRepository.reportNextVideo()
         showNextVideoPopup.value = false
+        failedStreamKeys.clear()
         streams.value = streams.value.copy(
             selectedVideoId = video.id,
             selectedEpisodeLabel = episodeDisplayLabel(
@@ -1810,17 +2011,20 @@ class MainViewModel(
                 title = video.title,
             ),
             releaseDateLabel = formatReleaseDate(video.released),
+            streams = emptyList(),
         )
         nextVideoJob?.cancel()
         nextVideoJob = viewModelScope.launch {
             runCatching { startServerInternal() }
+            var started = false
             val collector = launch {
                 catalogRepository.getMetaDetailsFlow(type = item.type, id = item.id, videoId = video.id, guessStreamPath = false)
                     .collect { details ->
-                        val options = catalogRepository.extractStreams(details).mapIndexed { index, coreStream ->
-                            buildStreamOption(index, coreStream)
-                        }
+                        val options = catalogRepository.extractStreams(details, expectedVideoId = video.id)
+                            .mapIndexed { index, coreStream -> buildStreamOption(index, coreStream) }
                         if (options.isNotEmpty()) {
+                            started = true
+                            streams.value = streams.value.copy(streams = options)
                             val preferred = lastPlayedOption?.let { last ->
                                 options.firstOrNull { it.addonTitle == last.addonTitle }
                             }
@@ -1829,7 +2033,14 @@ class MainViewModel(
                         }
                     }
             }
-            withTimeoutOrNull(30_000) { collector.join() }
+            try {
+                withTimeoutOrNull(30_000) { collector.join() }
+            } finally {
+                collector.cancel()
+            }
+            if (!started) {
+                closePlayer()
+            }
         }
     }
 
@@ -1871,8 +2082,154 @@ class MainViewModel(
 
     fun getPlayer(): com.stremio.mobile.player.Player? = playbackRepository.getPlayer()
 
+    fun playPlayer() = playbackRepository.play()
+
+    fun pausePlayer() = playbackRepository.pause()
+
     fun acceptIntent(intent: Intent?) {
-        latestIntentUri.value = intent?.dataString
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        val raw = intent.dataString?.trim()?.takeIf { it.isNotBlank() } ?: return
+        if (raw == lastHandledIntentUri) return
+        lastHandledIntentUri = raw
+        latestIntentUri.value = raw
+
+        when {
+            raw.startsWith("stremio://", ignoreCase = true) -> handleStremioDeepLink(raw)
+            raw.startsWith("magnet:", ignoreCase = true) -> handleMagnetDeepLink(raw)
+        }
+    }
+
+    private fun handleStremioDeepLink(raw: String) {
+        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return
+        val segments = buildList {
+            uri.host?.takeIf { it.isNotBlank() }?.let { add(it) }
+            addAll(uri.pathSegments)
+        }
+        val detailIndex = segments.indexOfFirst { it.equals("detail", ignoreCase = true) }
+        if (detailIndex >= 0 && segments.size > detailIndex + 2) {
+            val type = Uri.decode(segments[detailIndex + 1])
+            val id = Uri.decode(segments[detailIndex + 2])
+            if (type.isNotBlank() && id.isNotBlank()) {
+                openDetails(
+                    CatalogItem(
+                        id = id,
+                        type = type,
+                        name = id,
+                        poster = null,
+                        background = null,
+                        releaseInfo = null,
+                        imdbRating = null,
+                    )
+                )
+                return
+            }
+        }
+        installAddonByUrl(raw)
+    }
+
+    private fun handleMagnetDeepLink(raw: String) {
+        val query = raw.substringAfter('?', "").takeIf { it.isNotBlank() } ?: return
+        var infoHash: String? = null
+        var displayName: String? = null
+        val trackers = mutableListOf<String>()
+
+        for (pair in query.split('&')) {
+            val key = Uri.decode(pair.substringBefore('=')).lowercase(Locale.ROOT)
+            val value = Uri.decode(pair.substringAfter('=', ""))
+            when (key) {
+                "xt" -> {
+                    val btih = Regex("""urn:btih:([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE).find(value)?.groupValues?.get(1)
+                    if (!btih.isNullOrBlank()) {
+                        infoHash = when {
+                            btih.length == 40 && btih.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' } ->
+                                btih.lowercase(Locale.ROOT)
+                            btih.length == 32 -> decodeBase32ToHex(btih)
+                            else -> null
+                        }
+                    }
+                }
+                "dn" -> if (value.isNotBlank()) displayName = value
+                "tr" -> if (value.isNotBlank()) trackers.add(value)
+            }
+        }
+        val resolvedHash = infoHash ?: return
+        val normalizedTrackers = (StremioCore.normalizeTrackerUrls(trackers) + StremioCore.DEFAULT_PUBLIC_TRACKERS).distinct()
+        val engine = PlayerEngine.fromProfileValue(profileSettings.value?.playerType)
+        val title = displayName ?: "Magnet Stream"
+        val tramvai = com.stremio.core.types.resource.Stream.Tramvai(
+            infoHash = resolvedHash,
+            fileIdx = null,
+            announce = normalizedTrackers,
+        )
+
+        playJob?.cancel()
+        subtitleObserverJob?.cancel()
+        playJob = viewModelScope.launch {
+            runCatching { startServerInternal() }
+                .onFailure { error ->
+                    android.widget.Toast.makeText(
+                        appContext,
+                        "Streaming server failed: ${error.message ?: "Unknown error"}",
+                        android.widget.Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
+            val baseUrl = (serverController.state.value as? StreamingServerState.Ready)?.baseUrl?.trimEnd('/')
+                ?: StremioCore.STREAMING_SERVER_BASE
+            val guessedIdx = StremioCore.createTorrentOnServer(baseUrl, tramvai)
+            val streamUrl = StremioCore.buildTorrentStreamUrl(
+                baseUrl = baseUrl,
+                infoHash = resolvedHash,
+                fileIndex = guessedIdx,
+                announce = normalizedTrackers,
+            )
+            val loaded = playbackRepository.loadDirectUri(
+                uri = Uri.parse(streamUrl),
+                title = title,
+                startPositionMs = 0L,
+                engine = engine,
+                startPaused = false,
+            )
+            if (loaded) {
+                lastPlayedOption = null
+                resetPlaybackTransientState()
+                playerOpen.value = true
+                partySyncController.setActiveMedia(
+                    PartySyncMediaSanitizer.sanitizeFields(
+                        title = title,
+                        contentType = null,
+                        metaId = null,
+                        videoId = null,
+                        infoHash = resolvedHash,
+                        fileIdx = guessedIdx,
+                        fileName = displayName,
+                        streamUrl = null,
+                        streamName = title,
+                        addonBaseUrl = null,
+                    )
+                )
+            }
+        }
+    }
+
+    private fun decodeBase32ToHex(base32: String): String? {
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        var buffer = 0
+        var bitsLeft = 0
+        val out = java.io.ByteArrayOutputStream()
+        for (ch in base32.uppercase(Locale.ROOT)) {
+            if (ch == '=') break
+            val v = alphabet.indexOf(ch)
+            if (v < 0) return null
+            buffer = (buffer shl 5) or v
+            bitsLeft += 5
+            if (bitsLeft >= 8) {
+                out.write((buffer shr (bitsLeft - 8)) and 0xFF)
+                bitsLeft -= 8
+            }
+        }
+        val bytes = out.toByteArray()
+        return if (bytes.size == 20) bytes.joinToString("") { "%02x".format(it) } else null
     }
 
     fun startServer() {
@@ -1907,15 +2264,17 @@ class MainViewModel(
                 val ok = withContext(Dispatchers.IO) {
                     try {
                         val connection = URL(url).openConnection() as HttpURLConnection
-                        connection.requestMethod = "GET"
-                        connection.connectTimeout = 3000
-                        connection.readTimeout = 3000
-                        val responseCode = connection.responseCode
-                        if (responseCode == 200) {
-                            val text = connection.inputStream.bufferedReader().use { it.readText() }
-                            text.contains("success")
-                        } else {
-                            false
+                        connection.use { conn ->
+                            conn.requestMethod = "GET"
+                            conn.connectTimeout = 3000
+                            conn.readTimeout = 3000
+                            val responseCode = conn.responseCode
+                            if (responseCode == 200) {
+                                val text = conn.inputStream.bufferedReader().use { it.readText() }
+                                text.contains("success")
+                            } else {
+                                false
+                            }
                         }
                     } catch (e: Exception) {
                         false
@@ -1975,36 +2334,63 @@ class MainViewModel(
         val trimmed = query.trim()
         if (trimmed.isBlank()) {
             searchResults.value = CatalogShelf(title = "Search", isLoading = false)
+            searchShelves.value = emptyList()
             return
         }
         searchResults.value = CatalogShelf(title = "Search", isLoading = true)
         searchShelves.value = emptyList()
         searchJob = viewModelScope.launch {
             delay(300)
+            val requestedSearchPages = mutableSetOf<String>()
+            var completed = false
             val collector = launch {
                 catalogRepository.search(trimmed)
                     .map { board -> board to boardRepository.extractBoardShelves(board).filter { it.items.isNotEmpty() } }
                     .flowOn(Dispatchers.Default)
                     .collect { (board, shelves) ->
+                        val activeQueryExtra = board.selected?.extra
+                            ?.firstOrNull { it.name == "search" }
+                            ?.value
+                        if (activeQueryExtra != null && !activeQueryExtra.equals(trimmed, ignoreCase = false)) {
+                            return@collect
+                        }
+
                         val toPreload = board.catalogs
                             .flatMap { catalog -> catalog.pages.filter { it.content == null } }
                             .map { it.request.toString() }
-                            .filter { it !in requestedRequests }
+                            .filter { it !in requestedSearchPages }
                         if (board.catalogs.isNotEmpty() && toPreload.isNotEmpty()) {
-                            requestedRequests.addAll(toPreload)
+                            requestedSearchPages.addAll(toPreload)
                             catalogRepository.loadSearchRange(0, minOf(board.catalogs.size - 1, 14))
                         }
+
+                        val checkedCatalogs = board.catalogs.take(15)
+                        val anyStillLoading = checkedCatalogs.isEmpty() ||
+                            checkedCatalogs.any { catalog ->
+                                catalog.pages.any {
+                                    it.content == null || it.content is com.stremio.core.models.LoadablePage.Content.Loading
+                                }
+                            }
                         searchShelves.value = shelves
                         val items = shelves.flatMap { it.items }.distinctBy { "${it.type}-${it.id}" }
                         searchResults.value = CatalogShelf(
                             title = "Search",
                             items = items,
-                            isLoading = false
+                            isLoading = items.isEmpty() && anyStillLoading,
+                            error = if (!anyStillLoading && items.isEmpty()) "No results for \"$trimmed\"." else null,
                         )
+                        if (!anyStillLoading) {
+                            completed = true
+                            cancel()
+                        }
                     }
             }
-            withTimeoutOrNull(15_000) { collector.join() }
-            if (searchResults.value.isLoading) {
+            try {
+                withTimeoutOrNull(15_000) { collector.join() }
+            } finally {
+                collector.cancel()
+            }
+            if (!completed && searchResults.value.isLoading) {
                 searchResults.value = searchResults.value.copy(
                     isLoading = false,
                     error = if (searchShelves.value.isEmpty()) "No results for \"$trimmed\"." else null,
@@ -2028,10 +2414,11 @@ class MainViewModel(
         val raw = searchHistoryPrefs.getString("recent_queries", null) ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
+            val seen = mutableSetOf<String>()
             buildList {
                 for (i in 0 until arr.length()) {
                     val item = arr.optString(i).trim()
-                    if (item.isNotBlank()) add(item)
+                    if (item.isNotBlank() && seen.add(item.lowercase(Locale.ROOT))) add(item)
                 }
             }
         }.getOrDefault(emptyList())
@@ -2097,15 +2484,19 @@ class MainViewModel(
             recordSearchHistory(searchQuery.value)
         }
         detailsJob?.cancel()
-        val cachedMeta = downloadQueueManager.database.getMediaMeta(item.id)
-        val fallbackDetails = cachedMeta?.let { buildMetaDetailsFromOfflineEntity(item, it) }
         val isOnline = watchProgressSyncManager.isOnlineFlow.value
-        selectedDetails.value = fallbackDetails?.copy(isLoading = isOnline)
-            ?: MetaDetails(item = item, isLoading = isOnline)
-        if (!isOnline) {
-            return
-        }
+        selectedDetails.value = MetaDetails(item = item, isLoading = true)
         detailsJob = viewModelScope.launch {
+            val cachedMeta = withContext(Dispatchers.IO) {
+                downloadQueueManager.database.getMediaMeta(item.id)
+            }
+            val fallbackDetails = cachedMeta?.let { buildMetaDetailsFromOfflineEntity(item, it) }
+            if (selectedDetails.value?.item?.id != item.id) return@launch
+            selectedDetails.value = fallbackDetails?.copy(isLoading = isOnline)
+                ?: MetaDetails(item = item, isLoading = isOnline)
+            if (!isOnline) {
+                return@launch
+            }
             catalogRepository.getMetaDetailsFlow(type = item.type, id = item.id, videoId = null, guessStreamPath = false)
                 .collect { details ->
                     val metaItem = details.metaItem
@@ -2132,6 +2523,7 @@ class MainViewModel(
                         }
                         is com.stremio.core.models.LoadableMetaItem.Content.Ready -> {
                             val meta = content.value
+                            if (meta.id != item.id || meta.type != item.type) return@collect
                             val detailsItem = CatalogItem(
                                 id = meta.id,
                                 type = meta.type,
@@ -2163,6 +2555,7 @@ class MainViewModel(
                                 runtime = meta.runtime,
                                 year = meta.releaseInfo ?: detailsItem.releaseInfo,
                                 trailer = trailer,
+                                inLibrary = meta.inLibrary,
                                 isLoading = false,
                             )
                         }
@@ -2196,7 +2589,14 @@ class MainViewModel(
     }
 
     fun toggleLibrary(item: CatalogItem) {
-        val inLibrary = library.value.items.any { it.id == item.id && it.type == item.type }
+        val currentDetails = selectedDetails.value?.takeIf {
+            it.item.id == item.id && it.item.type == item.type
+        }
+        val inLibrary = currentDetails?.inLibrary
+            ?: library.value.items.any { it.id == item.id && it.type == item.type }
+        if (currentDetails != null) {
+            selectedDetails.value = currentDetails.copy(inLibrary = !inLibrary)
+        }
         if (inLibrary) {
             catalogRepository.removeFromLibrary(item.id)
             com.posthog.PostHog.capture(
@@ -2291,8 +2691,13 @@ class MainViewModel(
     }
 
     fun installAddonByUrl(rawUrl: String): Boolean {
-        val url = rawUrl.trim()
-        if (!url.startsWith("http://") && !url.startsWith("https://")) return false
+        val trimmed = rawUrl.trim()
+        val url = if (trimmed.startsWith("stremio://", ignoreCase = true)) {
+            "https://" + trimmed.substring("stremio://".length)
+        } else {
+            trimmed
+        }
+        if (!url.startsWith("http://", ignoreCase = true) && !url.startsWith("https://", ignoreCase = true)) return false
         val isUrl = runCatching { URL(url) }.isSuccess
         if (isUrl) {
             com.posthog.PostHog.capture(
@@ -2328,11 +2733,41 @@ class MainViewModel(
         }
     }
 
+    fun openAuthFlow() {
+        showAuthFlow.value = true
+    }
+
+    fun closeAuthFlow() {
+        showAuthFlow.value = false
+    }
+
     fun logout() {
+        if (playerOpen.value) {
+            closePlayer()
+        }
+        streamsJob?.cancel()
+        streamsJob = null
+        searchJob?.cancel()
+        searchJob = null
+        detailsJob?.cancel()
+        detailsJob = null
+        seasonPreviewJob?.cancel()
+        seasonPreviewJob = null
+        seasonDownloadJob?.cancel()
+        seasonDownloadJob = null
+        episodeDownloadJobs.values.forEach { it.cancel() }
+        episodeDownloadJobs.clear()
+        requestedRequests.clear()
+        restoredWatchHistoryMetaIds.clear()
+        failedStreamKeys.clear()
+        selectedDetails.value = null
+        streams.value = StreamsUiState()
+        isSearchOpen.value = false
         viewModelScope.launch { runCatching { authRepository.logout() } }
         authRepository.clearSavedSession()
         hasSavedAccount.value = false
         account.value = AccountUiState()
+        showAuthFlow.value = true
         refreshLibrary()
         com.posthog.PostHog.reset()
     }
@@ -2430,11 +2865,21 @@ class MainViewModel(
     // -------------------------------------------------------------------------
 
     fun playOfflineDownload(item: DownloadItemEntity) {
-        if (!item.isPlayableOffline) return
         playJob?.cancel()
         subtitleObserverJob?.cancel()
         noSeedsPollJob?.cancel()
+        failedStreamKeys.clear()
         playJob = viewModelScope.launch {
+            val playable = withContext(Dispatchers.IO) { item.isPlayableOffline }
+            if (!playable) {
+                android.widget.Toast.makeText(
+                    appContext,
+                    "Offline video file is missing.",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+                if (playerOpen.value) closePlayer()
+                return@launch
+            }
             val engine = PlayerEngine.fromProfileValue(profileSettings.value?.playerType)
             val subtitles = withContext(Dispatchers.IO) {
                 downloadQueueManager.database.getSubtitlesForVideo(item.videoId)
@@ -2446,18 +2891,12 @@ class MainViewModel(
             )
             if (!loaded) {
                 Timber.e("Failed to load offline download for videoId=${item.videoId}")
+                if (playerOpen.value) closePlayer()
                 return@launch
             }
+            resetPlaybackTransientState()
             activeOfflineDownload = item
-            smartNextEpisodeTriggeredForVideoId = null
             lastPlayedOption = null
-            nextVideo.value = null
-            showNextVideoPopup.value = false
-            dismissedNextVideoId = null
-            lastTimeReportMs = 0L
-            showNoSeedsBanner.value = false
-            noSeedsReason.value = null
-            unhealthySinceMs = null
             streams.value = streams.value.copy(isResolving = false, isOpen = false)
             selectedDetails.value = null
             playerOpen.value = true
@@ -2656,7 +3095,8 @@ class MainViewModel(
                     videoId = videoId,
                     guessStreamPath = guessStreamPath,
                 ).collect { details ->
-                    val downloadable = catalogRepository.extractStreams(details)
+                    if (details.metaItem?.request?.path?.id?.let { it == id } == false) return@collect
+                    val downloadable = catalogRepository.extractStreams(details, expectedVideoId = videoId)
                         .mapIndexed { index, coreStream -> buildStreamOption(index, coreStream) }
                         .filter { it.isDownloadable }
                     if (downloadable.isNotEmpty()) {
@@ -2693,32 +3133,46 @@ class MainViewModel(
     }
 
     fun requestMovieDownload(item: CatalogItem) {
-        val existing = downloadQueueManager.database.getDownloadItem(item.id)
-        if (existing != null) {
-            if (existing.isPlayableOffline) {
-                playOfflineDownload(existing)
-                return
-            } else if (existing.status == DownloadStatus.COMPLETED) {
-                downloadQueueManager.deleteDownload(item.id)
+        viewModelScope.launch {
+            val existing = downloadQueueManager.downloadsFlow.value.firstOrNull { it.videoId == item.id }
+                ?: withContext(Dispatchers.IO) { downloadQueueManager.database.getDownloadItem(item.id) }
+            if (existing != null) {
+                val playable = withContext(Dispatchers.IO) { existing.isPlayableOffline }
+                if (playable) {
+                    playOfflineDownload(existing)
+                    return@launch
+                } else if (existing.status == DownloadStatus.COMPLETED) {
+                    downloadQueueManager.deleteDownload(item.id)
+                }
             }
+            streamsJob?.cancel()
+            streamsJob = launchStreamsMenuJob(item, forDownloadMode = true)
         }
-        streamsJob?.cancel()
-        streamsJob = launchStreamsMenuJob(item, forDownloadMode = true)
     }
 
     fun requestEpisodeDownload(episode: EpisodeOption) {
         val currentStreams = streams.value
         val item = currentStreams.forItem ?: selectedDetails.value?.item ?: return
-        val existing = downloadQueueManager.database.getDownloadItem(episode.videoId)
-        if (existing != null) {
-            when (existing.status) {
+        // Ignore duplicate tap if already resolving this episode
+        if (episode.videoId in currentStreams.resolvingDownloadVideoIds ||
+            episodeDownloadJobs[episode.videoId]?.isActive == true
+        ) {
+            return
+        }
+
+        val inMemoryExisting = downloadQueueManager.downloadsFlow.value.firstOrNull { it.videoId == episode.videoId }
+        if (inMemoryExisting != null) {
+            when (inMemoryExisting.status) {
                 DownloadStatus.COMPLETED -> {
-                    if (existing.isPlayableOffline) {
-                        playOfflineDownload(existing)
-                        return
-                    } else {
-                        downloadQueueManager.deleteDownload(episode.videoId)
+                    viewModelScope.launch {
+                        val playable = withContext(Dispatchers.IO) { inMemoryExisting.isPlayableOffline }
+                        if (playable) {
+                            playOfflineDownload(inMemoryExisting)
+                        } else {
+                            downloadQueueManager.deleteDownload(episode.videoId)
+                        }
                     }
+                    return
                 }
                 DownloadStatus.DOWNLOADING, DownloadStatus.QUEUED -> {
                     downloadQueueManager.pauseDownload(episode.videoId)
@@ -2729,11 +3183,6 @@ class MainViewModel(
                     return
                 }
             }
-        }
-
-        // Ignore duplicate tap if already resolving this episode
-        if (episode.videoId in currentStreams.resolvingDownloadVideoIds) {
-            return
         }
 
         val isAskEveryTime = downloadQueueManager.triggerModeFlow.value == DownloadTriggerMode.ASK_EVERY_TIME
@@ -2755,7 +3204,7 @@ class MainViewModel(
         )
 
         // We have a chosen torrent family: check for exact/compatible match or prompt
-        viewModelScope.launch {
+        val job = viewModelScope.launch {
             try {
                 runCatching { startServerInternal() }
                 val resolvedOptions = resolveDownloadableStreams(
@@ -2768,18 +3217,18 @@ class MainViewModel(
                 )
                 val downloadable = resolvedOptions.filter { it.isDownloadable }
                 if (downloadable.isEmpty()) {
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(
-                            appContext,
-                            "No downloadable streams found for Episode ${episode.episode}",
-                            android.widget.Toast.LENGTH_SHORT
-                        ).show()
+                    android.widget.Toast.makeText(
+                        appContext,
+                        "No downloadable streams found for Episode ${episode.episode}",
+                        android.widget.Toast.LENGTH_SHORT
+                    ).show()
+                    if (streams.value.isOpen && streams.value.forItem?.id == item.id) {
+                        streams.value = streams.value.copy(
+                            forDownloadMode = true,
+                            promptTorrentFamilyNotice = true,
+                        )
+                        selectEpisode(episode)
                     }
-                    streams.value = streams.value.copy(
-                        forDownloadMode = true,
-                        promptTorrentFamilyNotice = true,
-                    )
-                    selectEpisode(episode)
                     return@launch
                 }
 
@@ -2797,25 +3246,27 @@ class MainViewModel(
                     )
                 } else {
                     // No exact or compatible match found: inform user and let them choose
-                    withContext(Dispatchers.Main) {
-                        android.widget.Toast.makeText(
-                            appContext,
-                            "No exact stream found for your torrent family on Episode ${episode.episode}. Please pick an alternative stream.",
-                            android.widget.Toast.LENGTH_LONG
-                        ).show()
+                    android.widget.Toast.makeText(
+                        appContext,
+                        "No exact stream found for your torrent family on Episode ${episode.episode}. Please pick an alternative stream.",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                    if (streams.value.isOpen && streams.value.forItem?.id == item.id) {
+                        streams.value = streams.value.copy(
+                            forDownloadMode = true,
+                            promptTorrentFamilyNotice = true,
+                        )
+                        selectEpisode(episode)
                     }
-                    streams.value = streams.value.copy(
-                        forDownloadMode = true,
-                        promptTorrentFamilyNotice = true,
-                    )
-                    selectEpisode(episode)
                 }
             } finally {
+                episodeDownloadJobs.remove(episode.videoId)
                 streams.value = streams.value.copy(
                     resolvingDownloadVideoIds = streams.value.resolvingDownloadVideoIds - episode.videoId
                 )
             }
         }
+        episodeDownloadJobs[episode.videoId] = job
     }
 
     fun downloadSeason(season: Int) {
@@ -2826,24 +3277,28 @@ class MainViewModel(
             .sortedBy { it.episode }
         if (episodesInSeason.isEmpty()) return
 
-        val episodesToDownload = episodesInSeason.filter { ep ->
-            val existing = downloadQueueManager.database.getDownloadItem(ep.videoId)
-            existing == null || !(existing.status == DownloadStatus.COMPLETED && existing.isPlayableOffline)
-        }
-        if (episodesToDownload.isEmpty()) return
+        seasonPreviewJob?.cancel()
+        seasonPreviewJob = viewModelScope.launch {
+            val (episodesToDownload, storageStats) = withContext(Dispatchers.IO) {
+                val missing = episodesInSeason.filter { ep ->
+                    val existing = downloadQueueManager.database.getDownloadItem(ep.videoId)
+                    existing == null || !(existing.status == DownloadStatus.COMPLETED && existing.isPlayableOffline)
+                }
+                missing to StorageVolumeManager(appContext).getStorageStats()
+            }
+            if (episodesToDownload.isEmpty()) return@launch
+            if (streams.value.forItem?.id != item.id && selectedDetails.value?.item?.id != item.id) return@launch
 
-        val storageStats = StorageVolumeManager(appContext).getStorageStats()
-        streams.value = streams.value.copy(
-            seasonDownloadConfirmation = SeasonDownloadConfirmationState(
-                season = season,
-                episodesToDownload = episodesToDownload,
-                isLoadingStreams = true,
-                freeSpaceBytes = storageStats.freeSpaceBytes,
-                totalSpaceBytes = storageStats.totalSpaceBytes,
+            streams.value = streams.value.copy(
+                seasonDownloadConfirmation = SeasonDownloadConfirmationState(
+                    season = season,
+                    episodesToDownload = episodesToDownload,
+                    isLoadingStreams = true,
+                    freeSpaceBytes = storageStats.freeSpaceBytes,
+                    totalSpaceBytes = storageStats.totalSpaceBytes,
+                )
             )
-        )
 
-        viewModelScope.launch {
             runCatching { startServerInternal() }
             val refEpisode = episodesToDownload.first()
             val resolvedOptions = resolveDownloadableStreams(
@@ -2862,13 +3317,18 @@ class MainViewModel(
                     ?: downloadable.firstOrNull()
             }
 
-            streams.value = streams.value.copy(
-                seasonDownloadConfirmation = streams.value.seasonDownloadConfirmation?.copy(
-                    availableStreams = downloadable,
-                    selectedOption = defaultOption,
-                    isLoadingStreams = false,
+            val conf = streams.value.seasonDownloadConfirmation
+            if (conf != null && conf.season == season &&
+                (streams.value.forItem?.id == item.id || selectedDetails.value?.item?.id == item.id)
+            ) {
+                streams.value = streams.value.copy(
+                    seasonDownloadConfirmation = conf.copy(
+                        availableStreams = downloadable,
+                        selectedOption = defaultOption,
+                        isLoadingStreams = false,
+                    )
                 )
-            )
+            }
         }
     }
 
@@ -2880,10 +3340,14 @@ class MainViewModel(
     }
 
     fun cancelSeasonDownload() {
+        seasonPreviewJob?.cancel()
+        seasonPreviewJob = null
         streams.value = streams.value.copy(seasonDownloadConfirmation = null)
     }
 
     fun confirmSeasonDownload() {
+        seasonPreviewJob?.cancel()
+        seasonPreviewJob = null
         val conf = streams.value.seasonDownloadConfirmation ?: return
         val chosenOption = conf.selectedOption ?: return
         val currentStreams = streams.value
@@ -2902,14 +3366,14 @@ class MainViewModel(
             var queuedCount = 0
 
             for (ep in conf.episodesToDownload) {
-                val existing = downloadQueueManager.database.getDownloadItem(ep.videoId)
-                if (existing != null &&
-                    ((existing.status == DownloadStatus.COMPLETED && existing.isPlayableOffline) ||
-                        existing.status == DownloadStatus.DOWNLOADING ||
-                        existing.status == DownloadStatus.QUEUED)
-                ) {
-                    continue
+                val shouldSkip = withContext(Dispatchers.IO) {
+                    val existing = downloadQueueManager.database.getDownloadItem(ep.videoId)
+                    existing != null &&
+                        ((existing.status == DownloadStatus.COMPLETED && existing.isPlayableOffline) ||
+                            existing.status == DownloadStatus.DOWNLOADING ||
+                            existing.status == DownloadStatus.QUEUED)
                 }
+                if (shouldSkip) continue
                 val options = resolveDownloadableStreams(
                     type = item.type,
                     id = item.id,
@@ -2981,12 +3445,15 @@ class MainViewModel(
         }
         streams.value = currentStreams.copy(episodes = updatedEpisodes)
 
-        val coreVideos = catalogRepository.extractVideos(core.getMetaDetails())
-        val matchingVideo = coreVideos.firstOrNull { it.id == episode.videoId }
-        if (matchingVideo != null) {
-            core.markVideoAsWatched(matchingVideo, newWatched)
-            viewModelScope.launch {
-                runCatching { core.syncLibrary() }
+        val coreMeta = core.getMetaDetails()
+        if (coreMeta.selected?.metaPath?.id == item.id) {
+            val coreVideos = catalogRepository.extractVideos(coreMeta)
+            val matchingVideo = coreVideos.firstOrNull { it.id == episode.videoId }
+            if (matchingVideo != null) {
+                core.markVideoAsWatched(matchingVideo, newWatched)
+                viewModelScope.launch {
+                    runCatching { core.syncLibrary() }
+                }
             }
         }
 
@@ -3015,9 +3482,11 @@ class MainViewModel(
         }
         streams.value = currentStreams.copy(episodes = updatedEpisodes)
 
-        core.markSeasonAsWatched(season, watched)
-        viewModelScope.launch {
-            runCatching { core.syncLibrary() }
+        if (core.getMetaDetails().selected?.metaPath?.id == item.id) {
+            core.markSeasonAsWatched(season, watched)
+            viewModelScope.launch {
+                runCatching { core.syncLibrary() }
+            }
         }
 
         viewModelScope.launch(Dispatchers.IO) {
@@ -3040,13 +3509,19 @@ class MainViewModel(
         if (!watchProgressSyncManager.isOnlineFlow.value) return
         val season = currentOffline.season ?: return
         val episode = currentOffline.episode ?: return
-        val seriesEpisodes = parseOfflineEpisodesForSeries(currentOffline.metaId)
-        val nextEp = seriesEpisodes.firstOrNull { it.season == season && it.episode == episode + 1 }
-            ?: seriesEpisodes.firstOrNull { it.season == season + 1 && it.episode == 1 }
-        val nextVideoId = nextEp?.videoId ?: "${currentOffline.metaId}:$season:${episode + 1}"
-        if (downloadQueueManager.database.getDownloadItem(nextVideoId) != null) return
 
         viewModelScope.launch {
+            val seriesEpisodes = withContext(Dispatchers.IO) {
+                parseOfflineEpisodesForSeries(currentOffline.metaId)
+            }
+            val nextEp = seriesEpisodes.firstOrNull { it.season == season && it.episode == episode + 1 }
+                ?: seriesEpisodes.firstOrNull { it.season == season + 1 && it.episode == 1 }
+            val nextVideoId = nextEp?.videoId ?: "${currentOffline.metaId}:$season:${episode + 1}"
+            val alreadyTracked = withContext(Dispatchers.IO) {
+                downloadQueueManager.database.getDownloadItem(nextVideoId) != null
+            }
+            if (alreadyTracked) return@launch
+
             runCatching { startServerInternal() }
             val options = resolveDownloadableStreams(
                 type = "series",
@@ -3064,7 +3539,9 @@ class MainViewModel(
                 preferredAddonTitle = currentOffline.addonTitle,
             ) ?: return@launch
 
-            val cachedMeta = downloadQueueManager.database.getMediaMeta(currentOffline.metaId)
+            val cachedMeta = withContext(Dispatchers.IO) {
+                downloadQueueManager.database.getMediaMeta(currentOffline.metaId)
+            }
             val catalogItem = cachedMeta?.toCatalogItem() ?: CatalogItem(
                 id = currentOffline.metaId,
                 type = "series",
@@ -3095,19 +3572,23 @@ class MainViewModel(
         }
     }
 
-    private fun findNextDownloadedEpisode(currentOffline: DownloadItemEntity): DownloadItemEntity? {
+    private suspend fun findNextDownloadedEpisode(currentOffline: DownloadItemEntity): DownloadItemEntity? {
         if (currentOffline.type != "series") return null
         val curSeason = currentOffline.season ?: return null
         val curEp = currentOffline.episode ?: return null
-        val candidates = downloadQueueManager.downloadsFlow.value
+        val rawCandidates = downloadQueueManager.downloadsFlow.value
             .filter {
-                it.metaId == currentOffline.metaId && it.isPlayableOffline
+                it.metaId == currentOffline.metaId && it.status == DownloadStatus.COMPLETED
             }
             .sortedWith(compareBy<DownloadItemEntity> { it.season ?: 0 }.thenBy { it.episode ?: 0 })
-        return candidates.firstOrNull {
+        val orderedAfterCurrent = rawCandidates.filter {
             val s = it.season ?: 0
             val e = it.episode ?: 0
             (s == curSeason && e > curEp) || (s > curSeason)
+        }
+        if (orderedAfterCurrent.isEmpty()) return null
+        return withContext(Dispatchers.IO) {
+            orderedAfterCurrent.firstOrNull { it.isPlayableOffline }
         }
     }
 
@@ -3257,7 +3738,11 @@ class MainViewModel(
 
     fun joinPartyRoom(code: String, name: String) = partySyncController.joinRoom(code, name)
 
-    fun leavePartyRoom() = partySyncController.leaveRoom()
+    fun leavePartyRoom() {
+        playJob?.cancel()
+        playJob = null
+        partySyncController.leaveRoom()
+    }
 
     fun sendPartyChat(text: String) = partySyncController.sendChat(text)
 
@@ -3288,14 +3773,20 @@ class MainViewModel(
         playJob?.cancel()
         subtitleObserverJob?.cancel()
         noSeedsPollJob?.cancel()
+        failedStreamKeys.clear()
         playJob = viewModelScope.launch {
-            val currentRoom = partySyncState.value.room ?: return@launch
-            val startPaused = currentRoom.playback.status != "playing"
-            val startPosMs = PartySyncMediaSanitizer.estimateTargetPositionMs(
-                playback = currentRoom.playback,
-                serverNowMs = System.currentTimeMillis() + partySyncState.value.clockOffsetMs,
-            )
+            val initialRoom = partySyncState.value.room ?: return@launch
             val engine = PlayerEngine.fromProfileValue(profileSettings.value?.playerType)
+
+            fun computeSyncTiming(): Pair<Boolean, Long>? {
+                val latestRoom = partySyncState.value.room ?: return null
+                val paused = latestRoom.playback.status != "playing"
+                val posMs = PartySyncMediaSanitizer.estimateTargetPositionMs(
+                    playback = latestRoom.playback,
+                    serverNowMs = System.currentTimeMillis() + partySyncState.value.clockOffsetMs,
+                )
+                return paused to posMs
+            }
 
             // 1. Prefer matching local offline download (by infoHash/fileIdx, else videoId)
             val matchingDownload = withContext(Dispatchers.IO) {
@@ -3314,6 +3805,7 @@ class MainViewModel(
                 val subtitles = withContext(Dispatchers.IO) {
                     downloadQueueManager.database.getSubtitlesForVideo(matchingDownload.videoId)
                 }
+                val (startPaused, startPosMs) = computeSyncTiming() ?: return@launch
                 val loaded = playbackRepository.loadOfflineDownload(
                     item = matchingDownload,
                     offlineSubtitles = subtitles,
@@ -3322,6 +3814,7 @@ class MainViewModel(
                     overrideStartPositionMs = startPosMs,
                 )
                 if (loaded) {
+                    resetPlaybackTransientState()
                     activeOfflineDownload = matchingDownload
                     lastPlayedOption = null
                     streams.value = streams.value.copy(isResolving = false, isOpen = false)
@@ -3336,6 +3829,7 @@ class MainViewModel(
             // 2. Public BitTorrent P2P stream (safe even when host uses Debrid)
             if (!media.streamHash.isNullOrBlank()) {
                 runCatching { startServerInternal() }
+                if (partySyncState.value.room?.code != initialRoom.code) return@launch
                 val baseUrl = (serverController.state.value as? StreamingServerState.Ready)?.baseUrl?.trimEnd('/')
                 if (!baseUrl.isNullOrBlank()) {
                     val matchingAddonTrackers = streams.value.streams
@@ -3358,6 +3852,7 @@ class MainViewModel(
                         connectTimeoutMs = 3_000,
                         readTimeoutMs = 5_000,
                     )
+                    val (startPaused, startPosMs) = computeSyncTiming() ?: return@launch
                     val fileIdx = media.fileIdx ?: guessedIdx ?: StremioCore.STREAMING_SERVER_AUTO_FILE_INDEX
                     val torrentUrl = StremioCore.buildTorrentStreamUrl(
                         baseUrl = baseUrl,
@@ -3374,7 +3869,7 @@ class MainViewModel(
                         startPaused = startPaused,
                     )
                     if (loaded) {
-                        activeOfflineDownload = null
+                        resetPlaybackTransientState()
                         lastPlayedOption = null
                         streams.value = streams.value.copy(isResolving = false, isOpen = false)
                         selectedDetails.value = null
@@ -3390,6 +3885,7 @@ class MainViewModel(
 
             // 3. Direct non-Debrid public HTTP URL
             if (!media.streamUrl.isNullOrBlank()) {
+                val (startPaused, startPosMs) = computeSyncTiming() ?: return@launch
                 val loaded = playbackRepository.loadDirectUri(
                     uri = Uri.parse(media.streamUrl),
                     title = media.title,
@@ -3398,7 +3894,7 @@ class MainViewModel(
                     startPaused = startPaused,
                 )
                 if (loaded) {
-                    activeOfflineDownload = null
+                    resetPlaybackTransientState()
                     lastPlayedOption = null
                     streams.value = streams.value.copy(isResolving = false, isOpen = false)
                     selectedDetails.value = null
@@ -3409,8 +3905,13 @@ class MainViewModel(
                 }
             }
 
-            // 4. Fallback for Debrid/private links with no infoHash: open title details so guest picks a stream
+            // 4. Fallback for Debrid/private links with no infoHash: close player if open and open details so guest picks a stream
             if (!media.metaId.isNullOrBlank()) {
+                // Detach playJob before closePlayer() so this coroutine does not self-cancel before openDetails().
+                playJob = null
+                if (playerOpen.value) {
+                    closePlayer()
+                }
                 partySyncController.closeSheet()
                 openDetails(
                     CatalogItem(
@@ -3423,6 +3924,7 @@ class MainViewModel(
                         imdbRating = null,
                     ),
                 )
+                partySyncController.showNoticeBanner("Host switched to a private stream — pick a stream to sync", 4000L)
             }
         }
     }

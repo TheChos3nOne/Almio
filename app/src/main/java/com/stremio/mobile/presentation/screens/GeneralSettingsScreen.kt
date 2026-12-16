@@ -168,7 +168,15 @@ private fun SettingsLinkRow(
                 .clickable {
                     triggerHaptic()
                     val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-                    context.startActivity(intent)
+                    runCatching {
+                        context.startActivity(intent)
+                    }.onFailure {
+                        android.widget.Toast.makeText(
+                            context,
+                            "No app found to open link.",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                    }
                 }
                 .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically,

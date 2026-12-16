@@ -69,22 +69,16 @@ class ExoStreamPlayer(
             ): androidx.media3.exoplayer.audio.AudioSink {
                 val audioPassthrough = settings?.audioPassthrough ?: false
                 val surroundSound = settings?.surroundSound ?: false
-                val audioCapabilities = if (!audioPassthrough || !surroundSound) {
-                    val encodings = if (audioPassthrough) {
-                        intArrayOf(
-                            android.media.AudioFormat.ENCODING_PCM_16BIT,
-                            android.media.AudioFormat.ENCODING_AC3,
-                            android.media.AudioFormat.ENCODING_E_AC3,
-                            android.media.AudioFormat.ENCODING_DTS,
-                            android.media.AudioFormat.ENCODING_DTS_HD
-                        )
-                    } else {
-                        intArrayOf(android.media.AudioFormat.ENCODING_PCM_16BIT)
-                    }
-                    val maxChannels = if (surroundSound) 8 else 2
-                    androidx.media3.exoplayer.audio.AudioCapabilities(encodings, maxChannels)
-                } else {
-                    androidx.media3.exoplayer.audio.AudioCapabilities.getCapabilities(context)
+                val audioCapabilities = when {
+                    audioPassthrough -> androidx.media3.exoplayer.audio.AudioCapabilities.getCapabilities(context)
+                    surroundSound -> androidx.media3.exoplayer.audio.AudioCapabilities(
+                        intArrayOf(android.media.AudioFormat.ENCODING_PCM_16BIT),
+                        8,
+                    )
+                    else -> androidx.media3.exoplayer.audio.AudioCapabilities(
+                        intArrayOf(android.media.AudioFormat.ENCODING_PCM_16BIT),
+                        2,
+                    )
                 }
                 return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context)
                     .setAudioCapabilities(audioCapabilities)
@@ -129,6 +123,7 @@ class ExoStreamPlayer(
     private var playerView: PlayerView? = null
     private var currentUri: Uri? = null
     private var currentStartPositionMs: Long = 0L
+    private var hasPlaybackProgressed: Boolean = false
     private var availableExternalSubtitles: List<ExternalSubtitle> = emptyList()
     private var attachedExternalSubtitle: ExternalSubtitle? = null
     private var selectedExternalSubtitleId: String? = null
@@ -144,6 +139,9 @@ class ExoStreamPlayer(
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
+            if (playbackState == androidx.media3.common.Player.STATE_READY || exoPlayer.currentPosition > 0L) {
+                hasPlaybackProgressed = true
+            }
             publishState(ended = playbackState == androidx.media3.common.Player.STATE_ENDED)
         }
 
@@ -162,6 +160,7 @@ class ExoStreamPlayer(
         override fun onCues(cueGroup: CueGroup) {
             if (activeSidecarSubtitle != null) {
                 renderSidecarCues(force = true)
+                playerView?.post { renderSidecarCues(force = true) }
             }
         }
     }
@@ -185,9 +184,11 @@ class ExoStreamPlayer(
         return PlayerView(context).apply {
             useController = false
             setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-            keepScreenOn = true
             resizeMode = playerView?.resizeMode ?: AspectRatioFrameLayout.RESIZE_MODE_FIT
             player = exoPlayer
+            // Re-register after binding PlayerView so our listener runs after PlayerView.ComponentListener.
+            exoPlayer.removeListener(listener)
+            exoPlayer.addListener(listener)
             playerView = this
             applySubtitleStyleToView()
             renderSidecarCues(force = true)
@@ -206,7 +207,8 @@ class ExoStreamPlayer(
         activeSidecarSubtitle = null
         lastRenderedSidecarCues = null
         currentUri = uri
-        currentStartPositionMs = startPositionMs
+        currentStartPositionMs = startPositionMs.coerceAtLeast(0L)
+        hasPlaybackProgressed = false
         availableExternalSubtitles = subtitles.distinctBy { it.id }
         attachedExternalSubtitle = null
         selectedExternalSubtitleId = null
@@ -221,7 +223,8 @@ class ExoStreamPlayer(
     override fun retry() {
         mutableRuntimeState.value = mutableRuntimeState.value.copy(error = null, ended = false)
         currentUri?.let { uri ->
-            val resumePosition = exoPlayer.currentPosition.coerceAtLeast(currentStartPositionMs)
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val resumePosition = if (hasPlaybackProgressed || pos > 0L) pos else currentStartPositionMs.coerceAtLeast(0L)
             exoPlayer.setMediaItem(buildMediaItem(uri, attachedExternalSubtitle), resumePosition)
         }
         exoPlayer.prepare()
@@ -244,14 +247,20 @@ class ExoStreamPlayer(
     }
 
     override fun seekTo(positionMs: Long) {
+        val targetMs = positionMs.coerceAtLeast(0L)
+        hasPlaybackProgressed = true
+        currentStartPositionMs = targetMs
         exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        exoPlayer.seekTo(positionMs)
+        exoPlayer.seekTo(targetMs)
         publishState()
     }
 
     override fun seekToExact(positionMs: Long) {
+        val targetMs = positionMs.coerceAtLeast(0L)
+        hasPlaybackProgressed = true
+        currentStartPositionMs = targetMs
         exoPlayer.setSeekParameters(SeekParameters.EXACT)
-        exoPlayer.seekTo(positionMs)
+        exoPlayer.seekTo(targetMs)
         publishState()
     }
 
@@ -293,6 +302,7 @@ class ExoStreamPlayer(
         externalSubtitleJob = null
         activeSidecarSubtitle = null
         lastRenderedSidecarCues = null
+        attachedExternalSubtitle = null
         selectedExternalSubtitleId = null
         enableTextTracks()
         selectTrack(parsed, C.TRACK_TYPE_TEXT)
@@ -304,6 +314,7 @@ class ExoStreamPlayer(
         externalSubtitleJob = null
         activeSidecarSubtitle = null
         lastRenderedSidecarCues = null
+        attachedExternalSubtitle = null
         selectedExternalSubtitleId = null
         setExoTextTrackDisabled(disabled = true, clearOverrides = true)
         playerView?.subtitleView?.setCues(emptyList())
@@ -342,6 +353,7 @@ class ExoStreamPlayer(
         externalSubtitleJob = null
         activeSidecarSubtitle = null
         lastRenderedSidecarCues = null
+        attachedExternalSubtitle = null
         selectedExternalSubtitleId = null
         scope.cancel()
         playerView?.player = null
@@ -362,8 +374,8 @@ class ExoStreamPlayer(
         publishState()
 
         externalSubtitleJob = scope.launch {
-            val parsed = withContext(Dispatchers.IO) {
-                ExternalSubtitleParser.loadFromUri(
+            val result = withContext(Dispatchers.IO) {
+                ExternalSubtitleParser.loadResultFromUri(
                     context = appContext,
                     okHttpClient = subtitleHttpClient,
                     url = sub.url,
@@ -371,26 +383,42 @@ class ExoStreamPlayer(
                 )
             }
             if (!isActive || selectedExternalSubtitleId != sub.id) return@launch
-            if (parsed != null) {
-                activeSidecarSubtitle = parsed
-                renderSidecarCues(force = true)
-                publishState()
-            } else {
-                // Fallback for exotic subtitle formats not handled by the lightweight sidecar parser.
-                attachedExternalSubtitle = sub
-                enableTextTracks()
-                rebuildMediaItemPreservingPlayback()
+            when (result) {
+                is ExternalSubtitleParser.LoadResult.Parsed -> {
+                    activeSidecarSubtitle = result.subtitle
+                    renderSidecarCues(force = true)
+                    publishState()
+                }
+                is ExternalSubtitleParser.LoadResult.UnsupportedFormat -> {
+                    // Fallback for exotic subtitle formats not handled by the lightweight sidecar parser.
+                    attachedExternalSubtitle = sub.copy(url = result.workingUrl)
+                    enableTextTracks()
+                    rebuildMediaItemPreservingPlayback()
+                }
+                is ExternalSubtitleParser.LoadResult.FetchFailed -> {
+                    selectedExternalSubtitleId = null
+                    attachedExternalSubtitle = null
+                    val transientMessage = "Could not load subtitles"
+                    publishState(error = transientMessage)
+                    launch {
+                        delay(3_500L)
+                        if (mutableRuntimeState.value.error == transientMessage) {
+                            publishState(error = null)
+                        }
+                    }
+                }
             }
         }
     }
 
     private fun renderSidecarCues(force: Boolean = false) {
         val subtitle = activeSidecarSubtitle ?: return
-        val adjustedMs = (exoPlayer.currentPosition - currentSubtitleStyle.delayMs).coerceAtLeast(0L)
-        val cues = subtitle.getCues(adjustedMs * 1000L)
+        val subtitleView = playerView?.subtitleView ?: return
+        val adjustedMs = exoPlayer.currentPosition - currentSubtitleStyle.delayMs
+        val cues = if (adjustedMs < 0L) emptyList() else subtitle.getCues(adjustedMs * 1000L)
         if (force || cues != lastRenderedSidecarCues) {
             lastRenderedSidecarCues = cues
-            playerView?.subtitleView?.setCues(cues)
+            subtitleView.setCues(cues)
         }
     }
 

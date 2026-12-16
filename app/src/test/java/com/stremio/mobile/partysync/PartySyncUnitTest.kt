@@ -336,4 +336,24 @@ class PartySyncUnitTest {
         assertTrue(PartySyncController.shouldDeferSeekUntilLoaded(-1L))
         assertFalse(PartySyncController.shouldDeferSeekUntilLoaded(120_000L))
     }
+
+    @Test
+    fun sanitizeFieldsStripsDebridStreamUrlDetectedFromAddonBaseUrl() {
+        val sanitized = PartySyncMediaSanitizer.sanitizeFields(
+            title = "Example Movie",
+            contentType = "movie",
+            metaId = "tt1234567",
+            videoId = "tt1234567",
+            infoHash = "0123456789abcdef0123456789abcdef01234567",
+            fileIdx = 0,
+            fileName = "Example.Movie.2024.1080p.mkv",
+            streamUrl = "https://cdn-edge-99.example.invalid/files/secret-token/movie.mkv",
+            streamName = "1080p",
+            addonBaseUrl = "https://torrentio.strem.fun/realdebrid=SECRETKEY123/manifest.json",
+        )
+        assertNotNull(sanitized)
+        assertNull(sanitized?.streamUrl)
+        assertTrue(sanitized?.isDebridSanitized == true)
+        assertEquals("0123456789abcdef0123456789abcdef01234567", sanitized?.streamHash)
+    }
 }

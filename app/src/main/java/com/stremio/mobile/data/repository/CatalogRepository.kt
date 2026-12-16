@@ -81,7 +81,8 @@ class CatalogRepository(private val core: StremioCore) {
 
     fun extractVideos(details: com.stremio.core.models.MetaDetails) = core.extractVideos(details)
 
-    fun extractStreams(details: com.stremio.core.models.MetaDetails) = core.extractStreams(details)
+    fun extractStreams(details: com.stremio.core.models.MetaDetails, expectedVideoId: String? = null) =
+        core.extractStreams(details, expectedVideoId = expectedVideoId)
 
     fun directUrl(stream: com.stremio.core.types.resource.Stream): String? = core.directUrl(stream)
 

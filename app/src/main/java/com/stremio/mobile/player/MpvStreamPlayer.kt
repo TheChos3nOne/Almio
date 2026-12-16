@@ -7,6 +7,7 @@ import android.view.View
 import `is`.xyz.mpv.BaseMPVView
 import `is`.xyz.mpv.MPVLib
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -30,61 +31,147 @@ class MpvStreamPlayer(
     override val runtimeState: StateFlow<PlayerRuntimeState> = mutableRuntimeState
 
     private var view: StremioMpvView? = null
-    private var initialized = false
-    private var surfaceReady = false
-    private var released = false
-    private var fileLoaded = false
-    private var loadRequested = false
-    private var desiredPaused = false
-    private var eofReached = false
-    private val addedSubtitleIds = mutableSetOf<String>()
-    private var resizeMode = PlayerResizeMode.FIT
+    @Volatile private var initialized = false
+    @Volatile private var surfaceReady = false
+    @Volatile private var released = false
+    @Volatile private var fileLoaded = false
+    @Volatile private var loadRequested = false
+    @Volatile private var desiredPaused = false
+    @Volatile private var desiredSubtitlesDisabled = false
+    @Volatile private var eofReached = false
+    @Volatile private var suppressNextEndFile = false
+    @Volatile private var resizeMode = PlayerResizeMode.FIT
 
-    private var currentUri: Uri? = null
-    private var currentStartPositionMs: Long = 0L
-    private var currentSubtitles: List<ExternalSubtitle> = emptyList()
-    private var currentPreferredSubtitleLang: String? = null
-    private var currentSubtitleStyle = PlayerSubtitleStyle()
+    @Volatile private var currentUri: Uri? = null
+    @Volatile private var currentStartPositionMs: Long = 0L
+    @Volatile private var currentSubtitles: List<ExternalSubtitle> = emptyList()
+    @Volatile private var currentPreferredSubtitleLang: String? = null
+    @Volatile private var currentSubtitleStyle = PlayerSubtitleStyle()
+    @Volatile private var pendingExternalSubtitleId: String? = null
+
+    private val addedSubtitleIds = ConcurrentHashMap.newKeySet<String>()
+    private val loadingSubtitleIds = ConcurrentHashMap.newKeySet<String>()
+
+    private val trackCacheLock = Any()
+    @Volatile private var tracksDirty = true
+    private var cachedAudioTracks: List<PlayerTrackOption> = emptyList()
+    private var cachedParsedSubtitles: List<PlayerTrackOption> = emptyList()
+    private var cachedSid: String? = null
+    private var cachedWidth: Int = 0
+    private var cachedHeight: Int = 0
+    private var cachedFps: Float = 0f
+
+    @Volatile private var cachedPositionMs: Long = 0L
+    @Volatile private var cachedDurationMs: Long = 0L
+    @Volatile private var cachedBufferedMs: Long = 0L
+    @Volatile private var cachedPaused: Boolean = true
+    @Volatile private var cachedBuffering: Boolean = false
+    @Volatile private var cachedSpeed: Float = 1f
+    @Volatile private var lastTimePublishMs: Long = 0L
 
     private val propertyReader = object : MpvTrackPropertyReader {
-        override fun getInt(property: String): Int? = runCatching { MPVLib.getPropertyInt(property) }.getOrNull()
-        override fun getString(property: String): String? = runCatching { MPVLib.getPropertyString(property) }.getOrNull()
-        override fun getBoolean(property: String): Boolean? = runCatching { MPVLib.getPropertyBoolean(property) }.getOrNull()
+        override fun getInt(property: String): Int? =
+            if (!initialized || released) null else runCatching { MPVLib.getPropertyInt(property) }.getOrNull()
+
+        override fun getString(property: String): String? =
+            if (!initialized || released) null else runCatching { MPVLib.getPropertyString(property) }.getOrNull()
+
+        override fun getBoolean(property: String): Boolean? =
+            if (!initialized || released) null else runCatching { MPVLib.getPropertyBoolean(property) }.getOrNull()
     }
 
     private val observer = object : MPVLib.EventObserver {
         override fun eventProperty(property: String) {
-            if (property == "track-list") publishState()
+            if (released) return
+            if (property == "track-list") {
+                tracksDirty = true
+                publishState()
+            }
         }
 
         override fun eventProperty(property: String, value: Long) {
+            if (released) return
             publishState()
         }
 
         override fun eventProperty(property: String, value: Boolean) {
-            if (property == "eof-reached") eofReached = value
+            if (released) return
+            when (property) {
+                "eof-reached" -> eofReached = value
+                "pause" -> cachedPaused = value
+                "paused-for-cache" -> cachedBuffering = value
+            }
             publishState()
         }
 
         override fun eventProperty(property: String, value: String) {
+            if (released) return
+            when (property) {
+                "sid" -> {
+                    cachedSid = value
+                    tracksDirty = true
+                }
+                "aid" -> tracksDirty = true
+            }
             publishState()
         }
 
         override fun eventProperty(property: String, value: Double) {
-            publishState()
+            if (released) return
+            val ms = (value.coerceAtLeast(0.0) * 1000.0).toLong()
+            when (property) {
+                "time-pos/full" -> {
+                    cachedPositionMs = ms
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastTimePublishMs < 200L) return
+                    lastTimePublishMs = now
+                    publishState()
+                }
+                "duration/full" -> {
+                    cachedDurationMs = ms
+                    publishState()
+                }
+                "demuxer-cache-time" -> {
+                    cachedBufferedMs = ms
+                }
+                "speed" -> {
+                    cachedSpeed = value.toFloat().let { if (it.isFinite() && it > 0f) it else 1f }
+                    publishState()
+                }
+                else -> publishState()
+            }
         }
 
         override fun event(eventId: Int) {
+            if (released) return
             when (eventId) {
                 MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                    suppressNextEndFile = false
                     fileLoaded = true
-                    addMissingExternalSubtitles()
+                    tracksDirty = true
+                    if (desiredSubtitlesDisabled && initialized && !released) {
+                        runCatching { MPVLib.setPropertyString("sid", "no") }
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        addMissingExternalSubtitles()
+                        val pendingId = pendingExternalSubtitleId
+                        if (pendingId != null && !desiredSubtitlesDisabled) {
+                            val sub = currentSubtitles.firstOrNull { it.id == pendingId }
+                            if (sub != null) {
+                                loadExternalSubtitleAsync(sub)
+                            }
+                        }
+                    }
                     publishState(error = null, ended = false)
                 }
                 MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
                     if (released) return
-                    val duration = mutableRuntimeState.value.durationMs
-                    val position = mutableRuntimeState.value.positionMs
+                    if (suppressNextEndFile) {
+                        suppressNextEndFile = false
+                        return
+                    }
+                    val duration = maxOf(cachedDurationMs, mutableRuntimeState.value.durationMs)
+                    val position = maxOf(cachedPositionMs, mutableRuntimeState.value.positionMs)
                     val reachedEnd = eofReached || (duration > 0 && duration - position <= 1_500)
                     if (reachedEnd) {
                         publishState(error = null, ended = true)
@@ -92,7 +179,10 @@ class MpvStreamPlayer(
                         publishState(error = "Playback failed", ended = false)
                     }
                 }
-                MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> publishState(error = null, ended = false)
+                MPVLib.MpvEvent.MPV_EVENT_PLAYBACK_RESTART -> {
+                    tracksDirty = true
+                    publishState(error = null, ended = false)
+                }
             }
         }
     }
@@ -108,10 +198,27 @@ class MpvStreamPlayer(
     }
 
     override fun createView(context: Context): View {
-        view?.destroy()
+        val currentView = view
+        if (currentView != null) {
+            if (initialized && fileLoaded) {
+                val pos = mutableRuntimeState.value.positionMs
+                if (pos > 0L) currentStartPositionMs = pos
+            }
+            initialized = false
+            surfaceReady = false
+            fileLoaded = false
+            loadRequested = false
+            eofReached = false
+            suppressNextEndFile = false
+            addedSubtitleIds.clear()
+            loadingSubtitleIds.clear()
+            tracksDirty = true
+            runCatching { currentView.destroy() }
+            view = null
+        }
         copyMpvAssets(appContext)
         return StremioMpvView(
-            context = context,
+            context = appContext,
             settings = settings,
             onSurfaceReady = {
                 surfaceReady = true
@@ -130,6 +237,9 @@ class MpvStreamPlayer(
             initialized = true
             applyResizeMode()
             applySubtitleStyle()
+            if (desiredSubtitlesDisabled) {
+                runCatching { MPVLib.setPropertyString("sid", "no") }
+            }
             loadIfReady()
         }
     }
@@ -142,56 +252,94 @@ class MpvStreamPlayer(
         settings: com.stremio.core.types.profile.Profile.Settings?,
     ) {
         currentUri = uri
-        currentStartPositionMs = startPositionMs
-        currentSubtitles = subtitles
+        currentStartPositionMs = startPositionMs.coerceAtLeast(0L)
+        currentSubtitles = subtitles.distinctBy { it.id }
         currentPreferredSubtitleLang = preferredSubtitleLang
+        desiredSubtitlesDisabled = false
+        pendingExternalSubtitleId = null
+        if (fileLoaded) {
+            suppressNextEndFile = true
+        }
         fileLoaded = false
         loadRequested = false
         eofReached = false
+        cachedPositionMs = 0L
+        cachedDurationMs = 0L
+        cachedBufferedMs = 0L
+        cachedPaused = desiredPaused
+        cachedBuffering = true
+        cachedSid = null
         addedSubtitleIds.clear()
+        loadingSubtitleIds.clear()
+        synchronized(trackCacheLock) {
+            cachedAudioTracks = emptyList()
+            cachedParsedSubtitles = emptyList()
+            cachedWidth = 0
+            cachedHeight = 0
+            cachedFps = 0f
+            tracksDirty = true
+        }
         mutableRuntimeState.value = PlayerRuntimeState(isBuffering = true)
         loadIfReady()
     }
 
     override fun retry() {
-        currentStartPositionMs = mutableRuntimeState.value.positionMs
+        val currentPos = maxOf(cachedPositionMs, mutableRuntimeState.value.positionMs)
+        if (currentPos > 0L) {
+            currentStartPositionMs = currentPos
+        }
+        if (fileLoaded) {
+            suppressNextEndFile = true
+        }
         fileLoaded = false
         loadRequested = false
         eofReached = false
+        pendingExternalSubtitleId = null
         addedSubtitleIds.clear()
+        loadingSubtitleIds.clear()
+        tracksDirty = true
         mutableRuntimeState.value = mutableRuntimeState.value.copy(error = null, ended = false, isBuffering = true)
         loadIfReady(force = true)
     }
 
     override fun play() {
         desiredPaused = false
-        if (!initialized) return
-        MPVLib.setPropertyBoolean("pause", false)
+        cachedPaused = false
+        if (!initialized || released) return
+        runCatching { MPVLib.setPropertyBoolean("pause", false) }
         publishState()
     }
 
     override fun pause() {
         desiredPaused = true
-        if (!initialized) return
-        MPVLib.setPropertyBoolean("pause", true)
+        cachedPaused = true
+        if (!initialized || released) return
+        runCatching { MPVLib.setPropertyBoolean("pause", true) }
         publishState()
     }
 
     override fun seekTo(positionMs: Long) {
-        if (!initialized) return
-        MPVLib.command(arrayOf("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute+keyframes"))
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        currentStartPositionMs = clampedMs
+        cachedPositionMs = clampedMs
+        if (!initialized || released) return
+        runCatching { MPVLib.command(arrayOf("seek", (clampedMs / 1000.0).toString(), "absolute+keyframes")) }
         publishState()
     }
 
     override fun seekToExact(positionMs: Long) {
-        if (!initialized) return
-        MPVLib.command(arrayOf("seek", (positionMs.coerceAtLeast(0L) / 1000.0).toString(), "absolute+exact"))
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        currentStartPositionMs = clampedMs
+        cachedPositionMs = clampedMs
+        if (!initialized || released) return
+        runCatching { MPVLib.command(arrayOf("seek", (clampedMs / 1000.0).toString(), "absolute+exact")) }
         publishState()
     }
 
     override fun setPlaybackSpeed(speed: Float) {
-        if (!initialized) return
-        MPVLib.setPropertyDouble("speed", speed.toDouble())
+        cachedSpeed = speed
+        if (!initialized || released) return
+        runCatching { MPVLib.setPropertyDouble("speed", speed.toDouble()) }
         publishState()
     }
 
@@ -202,30 +350,56 @@ class MpvStreamPlayer(
 
     override fun selectAudioTrack(id: String) {
         val parsed = MpvTrackId.parse(id) ?: return
-        if (parsed.kind != "audio" || !initialized) return
-        MPVLib.setPropertyInt("aid", parsed.mpvId)
+        if (parsed.kind != "audio" || !initialized || released) return
+        runCatching { MPVLib.setPropertyInt("aid", parsed.mpvId) }
+        tracksDirty = true
         publishState()
     }
 
     override fun selectSubtitleTrack(id: String) {
+        desiredSubtitlesDisabled = false
         if (id.startsWith(EXTERNAL_SUB_PREFIX)) {
             val externalId = id.removePrefix(EXTERNAL_SUB_PREFIX)
             val sub = currentSubtitles.firstOrNull { it.id == externalId } ?: return
-            if (initialized && addedSubtitleIds.add(sub.id)) {
-                runMpvSubAdd(sub, select = true)
+            if (!initialized || released) return
+            if (!fileLoaded) {
+                pendingExternalSubtitleId = sub.id
+                return
             }
-            publishState()
+            pendingExternalSubtitleId = sub.id
+            if (sub.id in addedSubtitleIds) {
+                val loadedTrack = synchronized(trackCacheLock) { cachedParsedSubtitles }
+                    .firstOrNull { track ->
+                        !track.embedded &&
+                            LanguageCatalog.matches(sub.lang, track.language) &&
+                            (sub.label == null || track.label.contains(sub.label, ignoreCase = true))
+                    }
+                loadedTrack?.let { MpvTrackId.parse(it.id) }?.let { parsed ->
+                    runCatching { MPVLib.setPropertyInt("sid", parsed.mpvId) }
+                    tracksDirty = true
+                    publishState()
+                }
+                return
+            }
+            scope.launch(Dispatchers.IO) {
+                loadExternalSubtitleAsync(sub)
+            }
             return
         }
+        pendingExternalSubtitleId = null
         val parsed = MpvTrackId.parse(id) ?: return
-        if (parsed.kind != "sub" || !initialized) return
-        MPVLib.setPropertyInt("sid", parsed.mpvId)
+        if (parsed.kind != "sub" || !initialized || released) return
+        runCatching { MPVLib.setPropertyInt("sid", parsed.mpvId) }
+        tracksDirty = true
         publishState()
     }
 
     override fun disableSubtitles() {
-        if (!initialized) return
-        MPVLib.setPropertyString("sid", "no")
+        desiredSubtitlesDisabled = true
+        pendingExternalSubtitleId = null
+        if (!initialized || released) return
+        runCatching { MPVLib.setPropertyString("sid", "no") }
+        tracksDirty = true
         publishState()
     }
 
@@ -239,7 +413,10 @@ class MpvStreamPlayer(
             .distinctBy { it.id }
         if (unique.size == currentSubtitles.size) return
         currentSubtitles = unique
-        if (fileLoaded) addMissingExternalSubtitles()
+        tracksDirty = true
+        if (fileLoaded && initialized && !released) {
+            scope.launch(Dispatchers.IO) { addMissingExternalSubtitles() }
+        }
         publishState()
     }
 
@@ -255,17 +432,23 @@ class MpvStreamPlayer(
 
     override fun release() {
         released = true
-        scope.cancel()
-        runCatching { MPVLib.removeObserver(observer) }
-        view?.destroy()
-        view = null
         initialized = false
+        surfaceReady = false
+        fileLoaded = false
+        loadRequested = false
+        pendingExternalSubtitleId = null
+        runCatching { MPVLib.removeObserver(observer) }
+        scope.cancel()
+        runCatching { view?.destroy() }
+        view = null
+        addedSubtitleIds.clear()
+        loadingSubtitleIds.clear()
         mutableRuntimeState.value = PlayerRuntimeState()
     }
 
     private fun loadIfReady(force: Boolean = false) {
         val uri = currentUri ?: return
-        if (!initialized || !surfaceReady) return
+        if (!initialized || released || !surfaceReady) return
         if (!force && (fileLoaded || loadRequested)) return
 
         loadRequested = true
@@ -280,60 +463,121 @@ class MpvStreamPlayer(
         } else {
             arrayOf("loadfile", targetPath, "replace")
         }
-        MPVLib.command(command)
-        MPVLib.setPropertyBoolean("pause", desiredPaused)
+        runCatching {
+            MPVLib.command(command)
+            MPVLib.setPropertyBoolean("pause", desiredPaused)
+        }
         publishState(error = null, ended = false)
     }
 
+    private fun loadExternalSubtitleAsync(sub: ExternalSubtitle) {
+        if (!initialized || released || !fileLoaded) return
+        if (sub.id in addedSubtitleIds) return
+        if (!loadingSubtitleIds.add(sub.id)) return
+        try {
+            if (!initialized || released || !fileLoaded) return
+            val shouldSelect = pendingExternalSubtitleId == sub.id || !desiredSubtitlesDisabled
+            val ok = runMpvSubAdd(sub, select = shouldSelect)
+            if (ok && initialized && !released && fileLoaded) {
+                addedSubtitleIds.add(sub.id)
+                tracksDirty = true
+                publishState()
+            } else if (!ok && initialized && !released) {
+                val transientMessage = "Could not load subtitles"
+                publishState(error = transientMessage)
+                scope.launch {
+                    delay(3_500L)
+                    if (mutableRuntimeState.value.error == transientMessage) {
+                        publishState(error = null)
+                    }
+                }
+            }
+        } finally {
+            loadingSubtitleIds.remove(sub.id)
+        }
+    }
+
     private fun addMissingExternalSubtitles() {
-        if (!initialized) return
-        currentSubtitles.forEach { subtitle ->
+        if (!initialized || released || !fileLoaded) return
+        val snapshot = currentSubtitles
+        snapshot.forEach { subtitle ->
+            if (!initialized || released || !fileLoaded) return
             // Only eagerly load local subtitle files on startup; remote addon subtitles are
             // exposed in subtitleTracks and fetched via sub-add on demand when selected.
             if (!subtitle.local) return@forEach
-            if (!addedSubtitleIds.add(subtitle.id)) return@forEach
-            val select = currentPreferredSubtitleLang != null &&
-                LanguageCatalog.matches(subtitle.lang, currentPreferredSubtitleLang)
-            runMpvSubAdd(subtitle, select = select || subtitle.local)
+            if (subtitle.id in addedSubtitleIds) return@forEach
+            if (!loadingSubtitleIds.add(subtitle.id)) return@forEach
+            try {
+                val select = !desiredSubtitlesDisabled &&
+                    (currentPreferredSubtitleLang != null &&
+                        LanguageCatalog.matches(subtitle.lang, currentPreferredSubtitleLang) || subtitle.local)
+                val ok = runMpvSubAdd(subtitle, select = select)
+                if (ok && initialized && !released && fileLoaded) {
+                    addedSubtitleIds.add(subtitle.id)
+                    tracksDirty = true
+                }
+            } finally {
+                loadingSubtitleIds.remove(subtitle.id)
+            }
+        }
+        if (tracksDirty) {
+            publishState()
         }
     }
 
-    private fun runMpvSubAdd(subtitle: ExternalSubtitle, select: Boolean) {
+    private fun runMpvSubAdd(subtitle: ExternalSubtitle, select: Boolean): Boolean {
+        if (!initialized || released) return false
         val baseLabel = subtitle.label?.takeIf { it.isNotBlank() } ?: subtitle.lang
         val label = if (subtitle.source != null) "$baseLabel (${subtitle.source})" else baseLabel
-        val subPath = if (subtitle.url.startsWith("file://", ignoreCase = true)) {
-            Uri.parse(subtitle.url).path ?: subtitle.url
-        } else {
-            subtitle.url
+        val candidates = buildList {
+            if (subtitle.url.isNotBlank()) add(subtitle.url)
+            if (!subtitle.fallbackUrl.isNullOrBlank() && subtitle.fallbackUrl != subtitle.url) {
+                add(subtitle.fallbackUrl)
+            }
         }
-        MPVLib.command(
-            arrayOf(
-                "sub-add",
-                subPath,
-                if (select) "select" else "auto",
-                label,
-                subtitle.lang,
-            )
-        )
+        for (rawUrl in candidates) {
+            if (!initialized || released) return false
+            val subPath = if (rawUrl.startsWith("file://", ignoreCase = true)) {
+                Uri.parse(rawUrl).path ?: rawUrl
+            } else {
+                rawUrl
+            }
+            val succeeded = runCatching {
+                MPVLib.command(
+                    arrayOf(
+                        "sub-add",
+                        subPath,
+                        if (select) "select" else "auto",
+                        label,
+                        subtitle.lang,
+                    )
+                )
+                true
+            }.getOrDefault(false)
+            if (succeeded) return true
+        }
+        return false
     }
 
     private fun applyResizeMode() {
-        if (!initialized) return
+        if (!initialized || released) return
         val properties = MpvResizeMapper.properties(resizeMode)
-        MPVLib.setPropertyBoolean("keepaspect", properties.keepAspect)
-        MPVLib.setPropertyDouble("panscan", properties.panscan)
+        runCatching {
+            MPVLib.setPropertyBoolean("keepaspect", properties.keepAspect)
+            MPVLib.setPropertyDouble("panscan", properties.panscan)
+        }
     }
 
     private fun applySubtitleStyle() {
-        if (!initialized) return
+        if (!initialized || released) return
         val style = currentSubtitleStyle
-        MPVLib.setPropertyDouble("sub-scale", style.sizePercent / 100.0)
-        MPVLib.setPropertyDouble("sub-pos", 100.0 - ((style.offsetPercent / 100.0) * 30.0))
-        MPVLib.setPropertyDouble("sub-delay", style.delayMs / 1000.0)
-        runCatching { MPVLib.setPropertyString("sub-color", style.textColor) }
-        runCatching { MPVLib.setPropertyString("sub-back-color", style.backgroundColor) }
-        runCatching { MPVLib.setPropertyString("sub-border-color", style.outlineColor) }
         runCatching {
+            MPVLib.setPropertyDouble("sub-scale", style.sizePercent / 100.0)
+            MPVLib.setPropertyDouble("sub-pos", 100.0 - ((style.offsetPercent / 100.0) * 30.0))
+            MPVLib.setPropertyDouble("sub-delay", style.delayMs / 1000.0)
+            MPVLib.setPropertyString("sub-color", style.textColor)
+            MPVLib.setPropertyString("sub-back-color", style.backgroundColor)
+            MPVLib.setPropertyString("sub-border-color", style.outlineColor)
             MPVLib.setPropertyString("sub-ass-override", if (style.assStyling) "no" else "force")
         }
     }
@@ -342,23 +586,32 @@ class MpvStreamPlayer(
         error: String? = mutableRuntimeState.value.error,
         ended: Boolean = mutableRuntimeState.value.ended,
     ) {
-        if (!initialized) return
+        if (!initialized || released) return
 
-        val durationMs = (runCatching { MPVLib.getPropertyDouble("duration/full") }.getOrNull() ?: 0.0)
-            .coerceAtLeast(0.0)
-            .times(1000.0)
-            .toLong()
-        val positionMs = (runCatching { MPVLib.getPropertyDouble("time-pos/full") }.getOrNull() ?: 0.0)
-            .coerceAtLeast(0.0)
-            .times(1000.0)
-            .toLong()
-        val paused = runCatching { MPVLib.getPropertyBoolean("pause") }.getOrNull() ?: true
-        val buffering = runCatching { MPVLib.getPropertyBoolean("paused-for-cache") }.getOrNull() ?: false
-        val speed = (runCatching { MPVLib.getPropertyDouble("speed") }.getOrNull() ?: 1.0).toFloat()
-        val (audioTracks, parsedSubtitleTracks) = MpvTrackParser.parse(propertyReader)
-        val loadedSubtitles = parsedSubtitleTracks.map { enrichSubtitleTrack(it) }
+        val (audioTracks, loadedSubtitles, sid, width, height, fps) = synchronized(trackCacheLock) {
+            if (tracksDirty) {
+                tracksDirty = false
+                val (audio, subs) = MpvTrackParser.parse(propertyReader)
+                cachedAudioTracks = audio
+                cachedParsedSubtitles = subs.map { enrichSubtitleTrack(it) }
+                cachedSid = runCatching { MPVLib.getPropertyString("sid") }.getOrNull()
+                cachedWidth = runCatching { MPVLib.getPropertyInt("width") }.getOrNull() ?: 0
+                cachedHeight = runCatching { MPVLib.getPropertyInt("height") }.getOrNull() ?: 0
+                cachedFps = runCatching { MPVLib.getPropertyDouble("container-fps") }.getOrNull()?.toFloat() ?: 0f
+            }
+            TrackSnapshot(
+                audioTracks = cachedAudioTracks,
+                loadedSubtitles = cachedParsedSubtitles,
+                sid = cachedSid,
+                width = cachedWidth,
+                height = cachedHeight,
+                fps = cachedFps,
+            )
+        }
+
+        val addedSnapshot = addedSubtitleIds.toSet()
         val unloadedExternalSubtitles = currentSubtitles
-            .filter { it.id !in addedSubtitleIds }
+            .filter { it.id !in addedSnapshot }
             .map { sub ->
                 val base = sub.label?.takeIf { it.isNotBlank() } ?: sub.lang.uppercase()
                 val label = if (sub.source != null) "$base (${sub.source})" else base
@@ -379,22 +632,29 @@ class MpvStreamPlayer(
                 )
             }
         val subtitleTracks = loadedSubtitles + unloadedExternalSubtitles
-        val sid = runCatching { MPVLib.getPropertyString("sid") }.getOrNull()
 
-        val width = runCatching { MPVLib.getPropertyInt("width") }.getOrNull() ?: 0
-        val height = runCatching { MPVLib.getPropertyInt("height") }.getOrNull() ?: 0
-        val fps = runCatching { MPVLib.getPropertyDouble("container-fps") }.getOrNull()?.toFloat() ?: 0f
+        val durationMs = cachedDurationMs
+        val positionMs = cachedPositionMs
+        val cacheTimeMs = cachedBufferedMs
+        val bufferedPositionMs = if (cacheTimeMs > 0L) {
+            cacheTimeMs.coerceIn(positionMs, durationMs.coerceAtLeast(cacheTimeMs))
+        } else {
+            positionMs
+        }
+        val paused = cachedPaused
+        val buffering = cachedBuffering
+        val speed = cachedSpeed
 
         mutableRuntimeState.value = PlayerRuntimeState(
             isPlaying = !paused && !buffering && error == null && !ended,
             isBuffering = buffering || (!fileLoaded && error == null && !ended),
             positionMs = positionMs,
             durationMs = durationMs,
-            bufferedPositionMs = durationMs,
+            bufferedPositionMs = bufferedPositionMs,
             speed = speed,
             audioTracks = audioTracks,
             subtitleTracks = subtitleTracks,
-            subtitlesDisabled = sid == "no" || subtitleTracks.none { it.selected },
+            subtitlesDisabled = desiredSubtitlesDisabled || sid == "no" || subtitleTracks.none { it.selected },
             error = error,
             ended = ended,
             videoWidth = width,
@@ -402,6 +662,15 @@ class MpvStreamPlayer(
             videoFrameRate = fps,
         )
     }
+
+    private data class TrackSnapshot(
+        val audioTracks: List<PlayerTrackOption>,
+        val loadedSubtitles: List<PlayerTrackOption>,
+        val sid: String?,
+        val width: Int,
+        val height: Int,
+        val fps: Float,
+    )
 
     private fun enrichSubtitleTrack(track: PlayerTrackOption): PlayerTrackOption {
         if (track.embedded) return track
@@ -477,6 +746,7 @@ class MpvStreamPlayer(
         override fun observeProperties() {
             MPVLib.observeProperty("time-pos/full", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("duration/full", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
+            MPVLib.observeProperty("demuxer-cache-time", MPVLib.MpvFormat.MPV_FORMAT_DOUBLE)
             MPVLib.observeProperty("pause", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("paused-for-cache", MPVLib.MpvFormat.MPV_FORMAT_FLAG)
             MPVLib.observeProperty("eof-reached", MPVLib.MpvFormat.MPV_FORMAT_FLAG)

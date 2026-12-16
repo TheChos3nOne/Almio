@@ -9,7 +9,11 @@ import com.stremio.mobile.data.model.StorageStats
 import com.stremio.mobile.data.model.formatBytesHuman
 import com.stremio.mobile.data.model.formatEtaHuman
 import com.stremio.mobile.data.model.formatSpeedHuman
+import com.stremio.mobile.data.model.normalizeQuality
+import com.stremio.mobile.data.model.qualityScore
+import com.stremio.mobile.update.UpdateRepository
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -133,6 +137,52 @@ class OfflineDownloadUnitTest {
             usedByDownloadsBytes = 10_000_000_000L,
         )
         assertTrue(stats.usedByOtherBytes == 60_000_000_000L)
+    }
+
+    @Test
+    fun `StorageVolumeManager sanitizeSegment rejects dot traversal segments`() {
+        assertEquals("unknown", StorageVolumeManager.sanitizeSegment("."))
+        assertEquals("unknown", StorageVolumeManager.sanitizeSegment(".."))
+        val sanitized = StorageVolumeManager.sanitizeSegment("../foo")
+        assertEquals("__foo", sanitized)
+        assertFalse(sanitized.contains("..") || sanitized.contains("/"))
+        val showSegment = StorageVolumeManager.sanitizeSegment("show/season:1")
+        assertFalse(showSegment == "." || showSegment == "..")
+    }
+
+    @Test
+    fun `UpdateRepository compareSemver follows SemVer precedence rules`() {
+        assertTrue(UpdateRepository.compareSemver("1.1.10", "1.1.9") > 0)
+        assertTrue(UpdateRepository.compareSemver("1.1.10", "1.1.10-debug") > 0)
+        assertTrue(UpdateRepository.compareSemver("1.1.10", "1.1.10-beta.1") > 0)
+        assertEquals(0, UpdateRepository.compareSemver("1.1.10+42", "1.1.10"))
+        assertTrue(UpdateRepository.compareSemver("1.2.0-beta.1", "1.1.99") > 0)
+        assertTrue(UpdateRepository.compareSemver("1.1.10-alpha.2", "1.1.10-alpha.1") > 0)
+    }
+
+    @Test
+    fun `normalizeQuality and qualityScore treat 4k as 2160p above 1080p and 480p`() {
+        assertEquals("2160p", normalizeQuality("4k"))
+        assertEquals("2160p", normalizeQuality("4K UHD"))
+        assertTrue(qualityScore("4k", "2160p") > qualityScore("1080p", "2160p"))
+        assertTrue(qualityScore("1080p", null) > qualityScore("480p", null))
+        assertTrue(qualityScore("4k", null) > qualityScore("1080p", null))
+    }
+
+    @Test
+    fun `TorrentDownloadEngine buildSelectiveTorrentDownloadUrl includes download=1 and normalizes trackers`() {
+        val url = TorrentDownloadEngine.buildSelectiveTorrentDownloadUrl(
+            baseUrl = "http://127.0.0.1:11470/",
+            infoHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+            fileIndex = 2,
+            trackers = listOf("udp://tracker.example:80/announce", "tracker=udp://tracker2.example:80"),
+            fileMustInclude = listOf("Episode 01.mkv"),
+        )
+        assertTrue(url.startsWith("http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/2?"))
+        assertTrue(url.contains("download=1"))
+        assertTrue(url.contains("tr="))
+        assertFalse(url.contains("tracker="))
+        assertTrue(url.contains("f=Episode%2001.mkv"))
     }
 }
 
