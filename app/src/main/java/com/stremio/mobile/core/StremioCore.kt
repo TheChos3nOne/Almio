@@ -524,6 +524,16 @@ class StremioCore(context: Context) {
 
     // region playback resolution ----------------------------------------------------------------
 
+    fun loadPlayerModel(option: CoreStream) {
+        val selected = Player.Selected(
+            stream = option.stream,
+            streamRequest = option.streamRequest,
+            metaRequest = option.metaRequest,
+            subtitlesPath = null,
+        )
+        dispatchLoad(ActionLoad.Args.Player(selected), Field.PLAYER)
+    }
+
     /**
      * Loads the Player model for [option] and emits the resolved playable URL once the core has
      * converted the stream (torrents are routed through the local streaming server). Direct URL
@@ -541,7 +551,7 @@ class StremioCore(context: Context) {
             return newStateFlow(Field.PLAYER)
                 .map {
                     val p = getPlayer()
-                    if (p.selected?.stream == option.stream) directUrl(p.stream) else null
+                    if (selectedMatchesCoreStream(p.selected, option)) directUrl(p.stream) else null
                 }
                 .onStart {
                     dispatchLoad(ActionLoad.Args.Player(selected), Field.PLAYER)
@@ -566,8 +576,7 @@ class StremioCore(context: Context) {
                     is LoadableConvertedStream.Content.Ready -> {
                         val url = directUrl(content.value)
                         if (url != null &&
-                            player.selected?.stream == option.stream &&
-                            player.selected?.streamRequest == option.streamRequest &&
+                            selectedMatchesCoreStream(player.selected, option) &&
                             url.contains(tramvai.infoHash, ignoreCase = true)
                         ) {
                             enrichLocalTorrentUrl(url, option.stream)
@@ -576,7 +585,7 @@ class StremioCore(context: Context) {
                         }
                     }
                     is LoadableConvertedStream.Content.Error -> {
-                        if (player.selected?.stream == option.stream) {
+                        if (selectedMatchesCoreStream(player.selected, option)) {
                             val guessedIdx = createTorrentOnServer(STREAMING_SERVER_BASE, tramvai)
                             buildTorrentStreamUrl(
                                 baseUrl = STREAMING_SERVER_BASE,
@@ -679,23 +688,7 @@ class StremioCore(context: Context) {
     }
 
     /** Best-effort extraction of an ExoPlayer-playable URL from a core [Stream]. */
-    fun directUrl(stream: Stream): String? {
-        return when (val source = stream.source) {
-            is Stream.Source.Url -> source.value.url
-            is Stream.Source.Tramvai -> {
-                val t = source.value
-                buildTorrentStreamUrl(
-                    baseUrl = STREAMING_SERVER_BASE,
-                    infoHash = t.infoHash,
-                    fileIndex = t.fileIdx,
-                    announce = t.announce,
-                    fileMustInclude = t.fileMustInclude,
-                )
-            }
-            is Stream.Source.External -> source.value.externalUrl
-            else -> null
-        }
-    }
+    fun directUrl(stream: Stream): String? = extractDirectUrl(stream)
 
     // endregion
 
@@ -734,6 +727,39 @@ class StremioCore(context: Context) {
             "udp://explodie.org:6969/announce",
             "https://tracker.tamersunion.org:443/announce",
         )
+
+        fun extractDirectUrl(stream: Stream): String? {
+            return when (val source = stream.source) {
+                is Stream.Source.Url -> source.value.url
+                is Stream.Source.Tramvai -> {
+                    val t = source.value
+                    buildTorrentStreamUrl(
+                        baseUrl = STREAMING_SERVER_BASE,
+                        infoHash = t.infoHash,
+                        fileIndex = t.fileIdx,
+                        announce = t.announce,
+                        fileMustInclude = t.fileMustInclude,
+                    )
+                }
+                is Stream.Source.External -> source.value.externalUrl
+                else -> null
+            }
+        }
+
+        internal fun selectedMatchesCoreStream(selected: Player.Selected?, option: CoreStream): Boolean {
+            if (selected == null) return false
+            val selectedVideoId = selected.streamRequest?.path?.id
+            if (selectedVideoId != null && selectedVideoId != option.streamRequest.path.id) {
+                return false
+            }
+            val optionTramvai = (option.stream.source as? Stream.Source.Tramvai)?.value
+            if (optionTramvai != null) {
+                val selectedTramvai = (selected.stream.source as? Stream.Source.Tramvai)?.value ?: return false
+                return selectedTramvai.infoHash.equals(optionTramvai.infoHash, ignoreCase = true) &&
+                    selectedTramvai.fileIdx == optionTramvai.fileIdx
+            }
+            return selected.stream == option.stream || extractDirectUrl(selected.stream) == extractDirectUrl(option.stream)
+        }
 
         private fun encodeQueryComponent(value: String): String =
             URLEncoder.encode(value, "UTF-8").replace("+", "%20")

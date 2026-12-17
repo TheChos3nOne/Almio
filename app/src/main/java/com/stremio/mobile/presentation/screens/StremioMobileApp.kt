@@ -638,6 +638,7 @@ fun StremioMobileApp(viewModel: MainViewModel) {
                     onUserSeek = viewModel::onPlayerUserSeek,
                     onUserSpeed = viewModel::onPlayerUserSpeed,
                     keepScreenOn = state.isKeepScreenOn,
+                    isResolving = playbackState.isResolving,
                     onPlay = viewModel::playPlayer,
                     onPause = viewModel::pausePlayer,
                 )

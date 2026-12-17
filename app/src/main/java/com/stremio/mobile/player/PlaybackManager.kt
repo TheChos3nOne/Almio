@@ -10,6 +10,7 @@ data class PlaybackState(
     val activeUri: String? = null,
     val title: String? = null,
     val isPlaying: Boolean = false,
+    val isResolving: Boolean = false,
     val loadNonce: Long = 0L,
 )
 
@@ -21,6 +22,18 @@ class PlaybackManager(
     private var player: Player? = null
 
     val state: StateFlow<PlaybackState> = mutableState
+
+    fun beginResolving(title: String?) {
+        player?.release()
+        player = null
+        mutableState.value = PlaybackState(
+            activeUri = null,
+            title = title,
+            isPlaying = false,
+            isResolving = true,
+            loadNonce = loadNonce.incrementAndGet(),
+        )
+    }
 
     fun load(
         uri: Uri,

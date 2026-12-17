@@ -1,9 +1,14 @@
 package com.stremio.mobile.core
 
+import com.stremio.core.models.Player
+import com.stremio.core.types.addon.ResourcePath
+import com.stremio.core.types.addon.ResourceRequest
 import com.stremio.core.types.resource.Stream
 import com.stremio.core.types.resource.StreamBehaviorHints
 import com.stremio.core.types.resource.StreamDeepLinks
+import com.stremio.mobile.player.ExoStreamPlayer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -123,5 +128,86 @@ class TorrentStreamResolutionTest {
             announce = StremioCore.DEFAULT_PUBLIC_TRACKERS,
         )
         assertTrue(url.contains("tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce"))
+    }
+
+    @Test
+    fun `selectedMatchesCoreStream matches normalized torrent identity and rejects mismatched fileIdx or episode`() {
+        val req1 = ResourceRequest(
+            base = "https://addon.example",
+            path = ResourcePath(resource = "stream", type = "series", id = "tt123456:1:1"),
+        )
+        val req2 = ResourceRequest(
+            base = "https://addon.example",
+            path = ResourcePath(resource = "stream", type = "series", id = "tt123456:1:2"),
+        )
+        val streamOption1 = Stream(
+            name = "Torrentio 1080p",
+            description = "Example S01E01",
+            source = Stream.Source.Tramvai(
+                Stream.Tramvai(
+                    infoHash = "ABCDEF0123456789ABCDEF0123456789ABCDEF01",
+                    fileIdx = 1,
+                ),
+            ),
+            behaviorHints = StreamBehaviorHints(notWebReady = false),
+            deepLinks = StreamDeepLinks(player = "", externalPlayer = StreamDeepLinks.ExternalPlayerLink()),
+        )
+        val selectedFromCore = Stream(
+            name = null,
+            description = null,
+            source = Stream.Source.Tramvai(
+                Stream.Tramvai(
+                    infoHash = "abcdef0123456789abcdef0123456789abcdef01",
+                    fileIdx = 1,
+                ),
+            ),
+            behaviorHints = StreamBehaviorHints(notWebReady = false),
+            deepLinks = StreamDeepLinks(player = "", externalPlayer = StreamDeepLinks.ExternalPlayerLink()),
+        )
+        val option = CoreStream(
+            stream = streamOption1,
+            streamRequest = req1,
+            metaRequest = null,
+            addonTitle = "Torrentio",
+        )
+        val matchingSelected = Player.Selected(
+            stream = selectedFromCore,
+            streamRequest = req1,
+            metaRequest = null,
+            subtitlesPath = null,
+        )
+        assertTrue(StremioCore.selectedMatchesCoreStream(matchingSelected, option))
+
+        val differentFileSelected = Player.Selected(
+            stream = selectedFromCore.copy(
+                source = Stream.Source.Tramvai(
+                    Stream.Tramvai(
+                        infoHash = "abcdef0123456789abcdef0123456789abcdef01",
+                        fileIdx = 2,
+                    ),
+                ),
+            ),
+            streamRequest = req1,
+            metaRequest = null,
+            subtitlesPath = null,
+        )
+        assertFalse(StremioCore.selectedMatchesCoreStream(differentFileSelected, option))
+
+        val differentEpisodeSelected = Player.Selected(
+            stream = selectedFromCore,
+            streamRequest = req2,
+            metaRequest = null,
+            subtitlesPath = null,
+        )
+        assertFalse(StremioCore.selectedMatchesCoreStream(differentEpisodeSelected, option))
+    }
+
+    @Test
+    fun `isLocalStreamingServerUri identifies local playback URIs and excludes downloads or remote URLs`() {
+        assertTrue(ExoStreamPlayer.isLocalStreamingServerUri("http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/0?tr=udp%3A%2F%2Ftracker"))
+        assertTrue(ExoStreamPlayer.isLocalStreamingServerUri("http://localhost:11470/abcdef0123456789abcdef0123456789abcdef01/-1"))
+        assertFalse(ExoStreamPlayer.isLocalStreamingServerUri("http://127.0.0.1:11470/abcdef0123456789abcdef0123456789abcdef01/0?download=1"))
+        assertFalse(ExoStreamPlayer.isLocalStreamingServerUri("https://cdn.example.com/movie.mkv"))
+        assertFalse(ExoStreamPlayer.isLocalStreamingServerUri("file:///storage/emulated/0/movie.mkv"))
     }
 }

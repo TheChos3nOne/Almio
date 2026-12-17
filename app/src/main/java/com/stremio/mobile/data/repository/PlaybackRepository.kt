@@ -37,6 +37,8 @@ class PlaybackRepository(
 
     fun pause() = playbackManager.pause()
 
+    fun beginResolving(title: String?) = playbackManager.beginResolving(title)
+
     fun loadOfflineDownload(
         item: DownloadItemEntity,
         offlineSubtitles: List<OfflineSubtitleEntity>,
@@ -117,6 +119,17 @@ class PlaybackRepository(
         return true
     }
 
+    private suspend fun primeCorePlayerForResume(option: com.stremio.mobile.core.CoreStream) {
+        runCatching {
+            core.loadPlayerModel(option)
+            withTimeoutOrNull(CORE_PLAYER_SYNC_TIMEOUT_MS) {
+                core.playerFlow().first { player ->
+                    StremioCore.selectedMatchesCoreStream(player.selected, option)
+                }
+            }
+        }
+    }
+
     suspend fun resolveAndLoadStream(
         option: StreamOption,
         engine: PlayerEngine = PlayerEngine.EXO,
@@ -124,24 +137,24 @@ class PlaybackRepository(
     ): Boolean {
         val tramvai = option.core.stream.source as? com.stremio.core.types.resource.Stream.Source.Tramvai
         val url = if (tramvai != null) {
-            withTimeoutOrNull(TORRENT_RESOLVE_TIMEOUT_MS) {
-                core.resolvePlayableUrl(option.core).first()
-            }?.takeIf { it.isNotBlank() } ?: run {
-                val guessedIdx = StremioCore.createTorrentOnServer(
-                    baseUrl = StremioCore.STREAMING_SERVER_BASE,
-                    torrent = tramvai.value,
-                )
-                StremioCore.buildTorrentStreamUrl(
-                    baseUrl = StremioCore.STREAMING_SERVER_BASE,
-                    infoHash = tramvai.value.infoHash,
-                    fileIndex = tramvai.value.fileIdx ?: guessedIdx,
-                    announce = tramvai.value.announce,
-                    fileMustInclude = tramvai.value.fileMustInclude,
-                )
-            }
+            primeCorePlayerForResume(option.core)
+            StremioCore.buildTorrentStreamUrl(
+                baseUrl = StremioCore.STREAMING_SERVER_BASE,
+                infoHash = tramvai.value.infoHash,
+                fileIndex = tramvai.value.fileIdx,
+                announce = tramvai.value.announce + StremioCore.DEFAULT_PUBLIC_TRACKERS,
+                fileMustInclude = tramvai.value.fileMustInclude,
+            )
         } else {
-            runCatching { core.resolvePlayableUrl(option.core).first() }.getOrNull()
-                ?: core.directUrl(option.core.stream)
+            val immediateDirect = core.directUrl(option.core.stream)?.takeIf { it.isNotBlank() }
+            if (immediateDirect != null) {
+                primeCorePlayerForResume(option.core)
+                immediateDirect
+            } else {
+                withTimeoutOrNull(TORRENT_RESOLVE_TIMEOUT_MS) {
+                    core.resolvePlayableUrl(option.core).first()
+                }
+            }
         }
 
         if (url.isNullOrBlank()) {
@@ -258,5 +271,6 @@ class PlaybackRepository(
 
     private companion object {
         private const val TORRENT_RESOLVE_TIMEOUT_MS = 12_000L
+        private const val CORE_PLAYER_SYNC_TIMEOUT_MS = 150L
     }
 }

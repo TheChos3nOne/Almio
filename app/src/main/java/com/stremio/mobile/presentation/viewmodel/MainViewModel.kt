@@ -1695,13 +1695,20 @@ class MainViewModel(
     private fun proceedWithPlayback(option: StreamOption) {
         playJob?.cancel()
         subtitleObserverJob?.cancel()
-        streams.value = streams.value.copy(isResolving = true, error = null)
+        val targetTitle = playbackDisplayTitle() ?: option.name
+        val hadStreamsSheetContext = streams.value.isOpen || streams.value.forItem != null
+        resetPlaybackTransientState()
+        streams.value = streams.value.copy(isResolving = false, isOpen = false, error = null)
+        playbackRepository.beginResolving(targetTitle)
+        playerOpen.value = true
         playJob = viewModelScope.launch {
             val engine = PlayerEngine.fromProfileValue(profileSettings.value?.playerType)
             if (streamRequiresLocalServer(option)) {
                 runCatching { startServerInternal() }
                     .onFailure { error ->
                         val errorMsg = "Streaming server failed to start: ${error.message ?: "Unknown error"}"
+                        playbackRepository.release()
+                        playerOpen.value = false
                         com.posthog.PostHog.capture(
                             event = "Stream Playback Failed",
                             properties = mapOf(
@@ -1710,7 +1717,7 @@ class MainViewModel(
                             )
                         )
                         streams.value = streams.value.copy(
-                            isOpen = streams.value.isOpen || streams.value.forItem != null,
+                            isOpen = hadStreamsSheetContext || streams.value.forItem != null,
                             isLoading = false,
                             isResolving = false,
                             error = errorMsg,
@@ -1721,9 +1728,11 @@ class MainViewModel(
             val loaded = playbackRepository.resolveAndLoadStream(
                 option = option,
                 engine = engine,
-                displayTitle = playbackDisplayTitle(),
+                displayTitle = targetTitle,
             )
             if (!loaded) {
+                playbackRepository.release()
+                playerOpen.value = false
                 com.posthog.PostHog.capture(
                     event = "Stream Playback Failed",
                     properties = mapOf(
@@ -1732,7 +1741,7 @@ class MainViewModel(
                     )
                 )
                 streams.value = streams.value.copy(
-                    isOpen = streams.value.isOpen || streams.value.forItem != null,
+                    isOpen = hadStreamsSheetContext || streams.value.forItem != null,
                     isLoading = false,
                     isResolving = false,
                     error = "Could not resolve a playable stream.",
@@ -1749,9 +1758,6 @@ class MainViewModel(
             )
             rememberLocalStreamSelection(option)
             lastPlayedOption = option
-            resetPlaybackTransientState()
-            streams.value = streams.value.copy(isResolving = false, isOpen = false)
-            playerOpen.value = true
             observeAddonSubtitlesForPlayback()
             startHealthWatch(option)
             val currentStreams = streams.value
@@ -1770,7 +1776,7 @@ class MainViewModel(
                 contentType = contentType,
                 metaId = metaId,
                 videoId = videoId,
-                displayTitle = playbackDisplayTitle() ?: option.name,
+                displayTitle = targetTitle,
                 addonBaseUrl = option.core.streamRequest.base,
             )
             partySyncController.setActiveMedia(sanitized)

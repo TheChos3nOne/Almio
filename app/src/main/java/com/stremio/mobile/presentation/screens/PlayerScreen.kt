@@ -142,6 +142,7 @@ fun PlayerScreen(
     onUserSeek: (positionMs: Long, speed: Float) -> Boolean = { _, _ -> true },
     onUserSpeed: (speed: Float, positionMs: Long) -> Boolean = { _, _ -> true },
     keepScreenOn: Boolean = true,
+    isResolving: Boolean = false,
     onPlay: () -> Unit = { player?.play() },
     onPause: () -> Unit = { player?.pause() },
     modifier: Modifier = Modifier,
@@ -385,7 +386,9 @@ fun PlayerScreen(
             LanguageCatalog.matches(track.languageCode ?: track.language, profileSettings?.audioLanguage)
         }
         if (defaultTrack != null) {
-            player.selectAudioTrack(defaultTrack.id)
+            if (!defaultTrack.selected) {
+                player.selectAudioTrack(defaultTrack.id)
+            }
             audioDefaultApplied = true
         }
     }
@@ -427,7 +430,9 @@ fun PlayerScreen(
 
         val defaultTrack = savedById ?: byLanguage
         if (defaultTrack != null) {
-            player.selectSubtitleTrack(defaultTrack.id)
+            if (!defaultTrack.selected) {
+                player.selectSubtitleTrack(defaultTrack.id)
+            }
             subtitleDefaultApplied = true
         }
     }
@@ -587,7 +592,8 @@ fun PlayerScreen(
         }
     }
 
-    val showFatalPlaybackError = playbackError != null && !isPlaying && !isBuffering
+    val effectiveBuffering = isBuffering || isResolving
+    val showFatalPlaybackError = playbackError != null && !isPlaying && !effectiveBuffering
     val realPlayerGlassEnabled = globalUiStyle == "modern" && glassEffectsMode != "static"
     val controlsBackdrop = if (realPlayerGlassEnabled) {
         rememberLayerBackdrop {
@@ -599,7 +605,7 @@ fun PlayerScreen(
     val speedOptions = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
     val controlsState = PlayerControlsState(
         isPlaying = isPlaying,
-        isBuffering = isBuffering,
+        isBuffering = effectiveBuffering,
         positionMs = positionMs,
         durationMs = durationMs,
         bufferedPositionMs = bufferedPositionMs,
@@ -960,7 +966,7 @@ fun PlayerScreen(
         }
 
         // Buffer Loading Overlay
-        if (isBuffering) {
+        if (effectiveBuffering) {
             CircularProgressIndicator(
                 color = AccentPurple,
                 modifier = Modifier

@@ -23,10 +23,13 @@ class JniStreamingServerController(
 ) : StreamingServerController {
     private val mutableState = MutableStateFlow<StreamingServerState>(StreamingServerState.Stopped)
     private val startMutex = Mutex()
+    @Volatile
+    private var lastHealthyAtMs: Long = 0L
     override val state: StateFlow<StreamingServerState> = mutableState
 
     companion object {
         private const val TAG = "JniStreamingServer"
+        private const val HEALTH_CACHE_MS = 15_000L
 
         init {
             System.loadLibrary("stream_server")
@@ -46,9 +49,15 @@ class JniStreamingServerController(
         startMutex.withLock {
             val current = mutableState.value
             if (current is StreamingServerState.Ready) {
-                if (waitForServerReady(current.baseUrl, timeoutMs = 750)) {
+                val now = System.currentTimeMillis()
+                if (now - lastHealthyAtMs < HEALTH_CACHE_MS) {
                     return
                 }
+                if (waitForServerReady(current.baseUrl, timeoutMs = 750)) {
+                    lastHealthyAtMs = System.currentTimeMillis()
+                    return
+                }
+                lastHealthyAtMs = 0L
                 Timber.tag(TAG).w("State was Ready but %s is not reachable; restarting native server", current.baseUrl)
                 dumpServerLogsToLogcat("ready-state unreachable")
                 stopNativeServer()
@@ -81,6 +90,7 @@ class JniStreamingServerController(
                 }
 
                 if (url != null && waitForServerReady(url)) {
+                    lastHealthyAtMs = System.currentTimeMillis()
                     Timber.tag(TAG).i("Streaming server ready at %s", url)
                     mutableState.value = StreamingServerState.Ready(url)
                 } else {
@@ -116,6 +126,7 @@ class JniStreamingServerController(
     }
 
     private suspend fun stopNativeServer() {
+        lastHealthyAtMs = 0L
         withContext(NonCancellable + Dispatchers.IO) {
             runCatching { stopServerNative() }
             runCatching { context.stopService(Intent(context, ServerService::class.java)) }

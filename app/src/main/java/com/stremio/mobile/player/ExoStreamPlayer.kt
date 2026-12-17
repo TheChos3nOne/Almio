@@ -38,8 +38,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.coroutineContext
 
 @OptIn(UnstableApi::class)
 class ExoStreamPlayer(
@@ -101,13 +103,14 @@ class ExoStreamPlayer(
 
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ 25_000,
-                /* maxBufferMs = */ 90_000,
-                /* bufferForPlaybackMs = */ 1_000,
-                /* bufferForPlaybackAfterRebufferMs = */ 2_000,
+                /* minBufferMs = */ 20_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 500,
+                /* bufferForPlaybackAfterRebufferMs = */ 1_500,
             )
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .setBackBuffer(30_000, true)
+            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(15_000, true)
             .build()
 
         ExoPlayer.Builder(appContext)
@@ -130,6 +133,7 @@ class ExoStreamPlayer(
     private var currentPreferredSubtitleLang: String? = null
     private var currentSubtitleStyle = PlayerSubtitleStyle()
     private var externalSubtitleJob: Job? = null
+    private var tailPrefetchJob: Job? = null
     private var activeSidecarSubtitle: Subtitle? = null
     private var lastRenderedSidecarCues: List<Cue>? = null
 
@@ -141,6 +145,10 @@ class ExoStreamPlayer(
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == androidx.media3.common.Player.STATE_READY || exoPlayer.currentPosition > 0L) {
                 hasPlaybackProgressed = true
+            }
+            if (playbackState == androidx.media3.common.Player.STATE_READY) {
+                tailPrefetchJob?.cancel()
+                tailPrefetchJob = null
             }
             publishState(ended = playbackState == androidx.media3.common.Player.STATE_ENDED)
         }
@@ -204,6 +212,8 @@ class ExoStreamPlayer(
     ) {
         externalSubtitleJob?.cancel()
         externalSubtitleJob = null
+        tailPrefetchJob?.cancel()
+        tailPrefetchJob = null
         activeSidecarSubtitle = null
         lastRenderedSidecarCues = null
         currentUri = uri
@@ -217,6 +227,7 @@ class ExoStreamPlayer(
         val mediaItem = buildMediaItem(uri, null)
         exoPlayer.setMediaItem(mediaItem, startPositionMs)
         exoPlayer.prepare()
+        startLocalTorrentTailPrefetch(uri)
         publishState(error = null, ended = false)
     }
 
@@ -351,6 +362,8 @@ class ExoStreamPlayer(
     override fun release() {
         externalSubtitleJob?.cancel()
         externalSubtitleJob = null
+        tailPrefetchJob?.cancel()
+        tailPrefetchJob = null
         activeSidecarSubtitle = null
         lastRenderedSidecarCues = null
         attachedExternalSubtitle = null
@@ -361,6 +374,36 @@ class ExoStreamPlayer(
         exoPlayer.removeListener(listener)
         exoPlayer.release()
         mutableRuntimeState.value = PlayerRuntimeState()
+    }
+
+    private fun startLocalTorrentTailPrefetch(uri: Uri) {
+        tailPrefetchJob?.cancel()
+        tailPrefetchJob = null
+        val uriString = uri.toString()
+        if (!isLocalStreamingServerUri(uriString)) return
+
+        tailPrefetchJob = scope.launch(Dispatchers.IO) {
+            // Let ExoPlayer's byte-0 request reach stream-server first so cold add_torrent runs once.
+            delay(100)
+            if (!isActive) return@launch
+            val request = Request.Builder()
+                .url(uriString)
+                .header("Range", "bytes=-2097152")
+                .build()
+            val call = sharedHttpClient.newCall(request)
+            val completionHandle = coroutineContext[Job]?.invokeOnCompletion { call.cancel() }
+            try {
+                runCatching {
+                    call.execute().use { response ->
+                        if (response.isSuccessful) {
+                            response.body?.byteStream()?.read()
+                        }
+                    }
+                }
+            } finally {
+                completionHandle?.dispose()
+            }
+        }
     }
 
     private fun loadExternalSubtitleSidecar(sub: ExternalSubtitle) {
@@ -637,10 +680,23 @@ class ExoStreamPlayer(
     companion object {
         private const val EXTERNAL_SUB_PREFIX = "ext:"
 
+        internal fun isLocalStreamingServerUri(uriString: String?): Boolean {
+            val raw = uriString?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+            val lower = raw.lowercase(Locale.ROOT)
+            val isLocalServer = lower.startsWith("http://127.0.0.1:11470/") ||
+                lower.startsWith("http://localhost:11470/")
+            if (!isLocalServer) return false
+            val query = lower.substringAfter('?', "")
+            if (query.isEmpty()) return true
+            return query.split('&').none { param ->
+                param == "download=1" || param == "download=true" || param == "download=yes"
+            }
+        }
+
         private val sharedHttpClient: OkHttpClient by lazy {
             OkHttpClient.Builder()
                 .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(30, TimeUnit.SECONDS)
+                .readTimeout(90, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .followRedirects(true)
                 .followSslRedirects(true)
